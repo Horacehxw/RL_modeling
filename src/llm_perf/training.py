@@ -14,6 +14,7 @@ from llm_perf._stage_utils import (
     _compute_pp_p2p_time,
     _pp_bubble_time,
     _optimizer_offload_time,
+    _num_micro_batches,
 )
 
 
@@ -49,8 +50,11 @@ def pretraining_time(model_cfg, hw, parallel_cfg, rl_cfg):
         t_optim_offload_policy = _optimizer_offload_time(model_cfg, hw, train_sim.weight_bytes)
 
     # --- Per-step total ---
-    t_policy_update *= rl_cfg.train_batch_size / parallel_cfg.dp
-    t_optim_offload_policy *= rl_cfg.train_batch_size / parallel_cfg.dp
+    # One simulation = one micro-batch; scale by the number of micro-batches
+    # per DP rank = train_batch_size / (dp * train_micro_batch_size).
+    num_micro_batches = _num_micro_batches(rl_cfg, parallel_cfg)
+    t_policy_update *= num_micro_batches
+    t_optim_offload_policy *= num_micro_batches
 
     # Compute total (before bubble and recompute overheads)
     t_compute = t_policy_update + t_optim_offload_policy

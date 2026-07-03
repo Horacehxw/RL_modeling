@@ -1273,7 +1273,7 @@ function renderKPIs(kpis, memory) {
   const feasible = kpis.feasible && memory.train_feasible && memory.gen_feasible && memory.ref_feasible;
 
   // Step Time
-  const reshardS = (kpis.reshard_gen_ref_seconds || 0) + (kpis.reshard_ref_train_seconds || 0);
+  const reshardS = (kpis.reshard_actor_sync_seconds || 0);
   const stepDetail = feasible ? 'Feasible' : 'Infeasible';
   setKPI('kpi-epoch', {
     value: `${kpis.step_time_seconds.toFixed(1)}s`,
@@ -1374,12 +1374,12 @@ function renderTimeline(timeline) {
   const genS = timeline.gen_seconds;
   const trainS = timeline.train_seconds;
   const refS = timeline.ref_seconds || 0;
-  const reshardGR = timeline.reshard_gen_ref_seconds || 0;
-  const reshardRT = timeline.reshard_ref_train_seconds || 0;
+  const reshardSync = timeline.reshard_actor_sync_seconds || 0;
   const stepS = timeline.step_time_seconds || 0;
 
-  // Phases run serially on the shared device pool:
-  // gen → reshard → ref → reshard → train. Stacked bar shows cumulative time.
+  // Phases run serially on the shared device pool (colocated HybridEngine):
+  // gen → ref → train → actor weight sync (train→gen). Stacked bar shows
+  // cumulative time.
   const traces = [];
   const seg = (x, name, color, light) => {
     if (!(x > 0)) return;
@@ -1392,10 +1392,9 @@ function renderTimeline(timeline) {
   };
 
   seg(genS, 'Generation', '#7c3aed');
-  seg(reshardGR, 'Reshard (gen→ref)', '#fbbf24', true);
   seg(refS, 'Reference', '#06b6d4');
-  seg(reshardRT, 'Reshard (ref→train)', '#fbbf24', true);
   seg(trainS, 'Training', '#ea580c');
+  seg(reshardSync, 'Actor sync (train→gen)', '#fbbf24', true);
 
   const layout = {
     barmode: 'stack',

@@ -193,3 +193,38 @@ def test_pp_bubble_ratio(model_cfg, hw, rl_cfg):
     assert t1 > 0
     assert t4 > 0
     assert t1 != t4
+
+
+def test_pp_bubble_formula_1f1b():
+    """Bubble multiplier is the standard 1F1B (pp-1)/M, not (pp-1)/(M+pp-1) (#6)."""
+    from llm_perf._stage_utils import _pp_bubble_time
+
+    tnb = 100.0
+    assert _pp_bubble_time(tnb, ParallelismConfig(pp=8), 8) == pytest.approx(100 * 7 / 8)
+    assert _pp_bubble_time(tnb, ParallelismConfig(pp=4), 16) == pytest.approx(100 * 3 / 16)
+    # pp=1 or no micro-batches → no bubble
+    assert _pp_bubble_time(tnb, ParallelismConfig(pp=1), 8) == 0.0
+
+
+def test_num_micro_batches_divides_by_mbs():
+    """Micro-batch count = train_batch_size/(dp*mbs) — the /mbs was missing (#2)."""
+    from llm_perf._stage_utils import _num_micro_batches
+
+    p = ParallelismConfig(tp=1, pp=1, dp=8)
+    assert _num_micro_batches(WorkloadConfig(train_batch_size=64, train_micro_batch_size=1), p) == pytest.approx(8)
+    assert _num_micro_batches(WorkloadConfig(train_batch_size=64, train_micro_batch_size=4), p) == pytest.approx(2)
+
+
+def test_pretraining_time_scales_with_num_micro_batches(model_cfg, hw):
+    """Fixing mbs and halving train_batch_size halves the number of micro-batches,
+    so the per-step policy-update time roughly halves (#2 scaling correctness)."""
+    from llm_perf.training import pretraining_time
+
+    p = ParallelismConfig(tp=8, pp=1, dp=1)
+    big = WorkloadConfig(train_batch_size=64, train_micro_batch_size=2,
+                         avg_prompt_len=256, avg_response_len=256)
+    small = WorkloadConfig(train_batch_size=32, train_micro_batch_size=2,
+                           avg_prompt_len=256, avg_response_len=256)
+    _, _, bd_big = pretraining_time(model_cfg, hw, p, big)
+    _, _, bd_small = pretraining_time(model_cfg, hw, p, small)
+    assert bd_big.policy_update == pytest.approx(2 * bd_small.policy_update, rel=1e-6)

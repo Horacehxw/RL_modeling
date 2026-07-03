@@ -65,8 +65,7 @@ class TargetReport:
     gen_time_seconds: float  # Generation phase wall-clock time in seconds
     train_time_seconds: float  # Training phase wall-clock time in seconds
     ref_time_seconds: float  # Reference phase wall-clock time in seconds
-    reshard_gen_ref_seconds: float = 0.0  # Resharding time gen→ref phase transition
-    reshard_ref_train_seconds: float = 0.0  # Resharding time ref→train phase transition
+    reshard_actor_sync_seconds: float = 0.0  # Actor weight sync train→gen (colocated HybridEngine)
     train_breakdown: TrainBreakdown = field(default_factory=TrainBreakdown)  # Train-phase time breakdown
     memory: MemoryProfile = None  # Per-device memory breakdown
     gen_parallel: object = None  # ParallelismConfig used for generation
@@ -96,10 +95,6 @@ def format_table(report: TargetReport) -> str:
         f"   Samples/s:       {report.gen_samples_per_sec:.2f}",
         f"   Time:            {report.gen_time_seconds:.1f} s",
     ]
-    if report.reshard_gen_ref_seconds > 0:
-        lines.append("-" * 60)
-        lines.append(" Reshard (gen→ref):")
-        lines.append(f"   Time:            {report.reshard_gen_ref_seconds:.1f} s")
     lines.append("-" * 60)
     lines += [
         " Reference:",
@@ -107,10 +102,10 @@ def format_table(report: TargetReport) -> str:
         f"   Samples/s:       {report.ref_samples_per_sec:.2f}",
         f"   Time:            {report.ref_time_seconds:.1f} s",
     ]
-    if report.reshard_ref_train_seconds > 0:
+    if report.reshard_actor_sync_seconds > 0:
         lines.append("-" * 60)
-        lines.append(" Reshard (ref→train):")
-        lines.append(f"   Time:            {report.reshard_ref_train_seconds:.1f} s")
+        lines.append(" Actor weight sync (train→gen):")
+        lines.append(f"   Time:            {report.reshard_actor_sync_seconds:.1f} s")
     lines.append("-" * 60)
     lines += [
         " Training:",

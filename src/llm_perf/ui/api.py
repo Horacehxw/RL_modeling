@@ -783,8 +783,7 @@ def predict(req: PredictRequest):
                 "gen_time_seconds": round(gen_t, 1),
                 "train_time_seconds": round(train_t, 1),
                 "ref_time_seconds": round(ref_t, 1),
-                "reshard_gen_ref_seconds": round(report.reshard_gen_ref_seconds, 2),
-                "reshard_ref_train_seconds": round(report.reshard_ref_train_seconds, 2),
+                "reshard_actor_sync_seconds": round(report.reshard_actor_sync_seconds, 2),
                 "feasible": report.feasible,
             },
             "memory": {
@@ -810,8 +809,7 @@ def predict(req: PredictRequest):
                 "gen_seconds": round(gen_t, 1),
                 "train_seconds": round(train_t, 1),
                 "ref_seconds": round(ref_t, 1),
-                "reshard_gen_ref_seconds": round(report.reshard_gen_ref_seconds, 2),
-                "reshard_ref_train_seconds": round(report.reshard_ref_train_seconds, 2),
+                "reshard_actor_sync_seconds": round(report.reshard_actor_sync_seconds, 2),
                 "step_time_seconds": round(report.step_time_seconds, 1),
             },
             "topology": {

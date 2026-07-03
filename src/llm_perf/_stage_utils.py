@@ -99,21 +99,20 @@ def _compute_pp_p2p_time_fwd(model_cfg, hw, parallel_cfg, batch_size, seq_len):
 def _pp_bubble_time(t_non_bubble, parallel_cfg, num_micro_batches):
     """PP bubble idle time for a pipeline execution.
 
-    In 1F1B, the pipeline warmup/cooldown leaves (pp-1) micro-batches
-    of idle time on some stages. Each micro-batch takes
-    t_non_bubble / M time (compute + recompute + p2p), so the bubble
-    is (pp-1) * (t_non_bubble / M) = t_non_bubble * (pp-1) / M.
+    Standard 1F1B pipeline bubble (Narayanan et al., arXiv:2104.04473):
+    the warmup/cooldown leaves (pp-1) micro-batches of idle time on some
+    stages. Here t_non_bubble is the ideal (bubble-free) compute time for
+    all M micro-batches, so per-micro-batch time is t_non_bubble / M and
 
-    We express this as:
-      bubble_ratio = (pp-1) / (M + pp-1)
-      t_bubble = t_non_bubble * bubble_ratio
+      t_bubble = (pp-1) * (t_non_bubble / M) = t_non_bubble * (pp-1) / M.
 
-    This avoids the circular dependency: t_bubble depends on
-    t_non_bubble (which excludes the bubble itself), and
-    t_step = t_non_bubble + t_bubble.
+    The bubble *fraction* of the full step is (pp-1)/(M+pp-1), but that is
+    a fraction of the total step (incl. bubble), not of t_non_bubble — so
+    the multiplier applied to t_non_bubble is (pp-1)/M.
 
     Args:
-      t_non_bubble: Total non-bubble time (compute + recompute + p2p).
+      t_non_bubble: Total non-bubble (ideal) time for all M micro-batches
+        (compute + recompute + p2p).
       parallel_cfg: ParallelismConfig with pp field.
       num_micro_batches: Number of micro-batches in this pipeline execution.
 
@@ -123,8 +122,26 @@ def _pp_bubble_time(t_non_bubble, parallel_cfg, num_micro_batches):
     if parallel_cfg.pp <= 1 or num_micro_batches <= 0:
             return 0.0
     M = num_micro_batches
-    bubble_ratio = (parallel_cfg.pp - 1) / (M + parallel_cfg.pp - 1)
+    bubble_ratio = (parallel_cfg.pp - 1) / M
     return t_non_bubble * bubble_ratio
+
+
+def _num_micro_batches(rl_cfg, parallel_cfg):
+    """Micro-batches processed per DP rank per optimizer step.
+
+    One DAG simulation (build_training_step / build_forward_pass) covers a
+    SINGLE micro-batch of train_micro_batch_size samples. To scale a per-
+    micro-batch simulated time up to the full step we multiply by the number
+    of micro-batches per DP rank:
+
+        num_micro_batches = train_batch_size / (dp * train_micro_batch_size)
+
+    (Scaling by train_batch_size / dp — i.e. omitting the division by
+    train_micro_batch_size — overestimates step time by a factor of the
+    micro-batch size.)
+    """
+    mbs = max(1, rl_cfg.train_micro_batch_size)
+    return rl_cfg.train_batch_size / (parallel_cfg.dp * mbs)
 
 
 def _optimizer_offload_time(model_cfg, hw, weight_bytes):
@@ -174,10 +191,14 @@ def _simulate_slowest_stage(build_fn, model_cfg, hw, parallel_cfg, rl_cfg, **kwa
     slowest_time = 0.0
     stage0_sim = None
 
+    num_stages = len(stages)
     for i, stage_layers in enumerate(stages):
         ops_list = build_fn(
             model_cfg, hw, parallel_cfg, rl_cfg,
-            stage_layers=stage_layers, **kwargs,
+            stage_layers=stage_layers,
+            is_first_stage=(i == 0),
+            is_last_stage=(i == num_stages - 1),
+            **kwargs,
         )
         sim = simulate(ops_list)
         stage_time = sim.wall_clock_time

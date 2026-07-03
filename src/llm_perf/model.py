@@ -67,16 +67,16 @@ class LLMPerformanceModel:
             self.model, self.hw, ref_parallel, rl_cfg
         )
 
-        # Resharding time: phases run serially on the shared device pool
-        # (gen → ref → train); when the parallelism layout changes between
-        # phases, model weights must be redistributed across devices.
-        t_reshard_gen_ref = _reshard_time(
-            self.model, self.hw, gen_parallel, ref_parallel
+        # Resharding time (colocated HybridEngine, e.g. veRL, arXiv:2409.19256):
+        # gen/train/ref share the device pool. After each policy update the
+        # updated ACTOR weights must be synced from the training layout to the
+        # generation (rollout) layout — this is the dominant per-step reshard.
+        # The reference and reward models are frozen, so they are never
+        # resharded per step (their layouts are fixed).
+        t_reshard_actor_sync = _reshard_time(
+            self.model, self.hw, train_parallel, gen_parallel
         )
-        t_reshard_ref_train = _reshard_time(
-            self.model, self.hw, ref_parallel, train_parallel
-        )
-        t_reshard = t_reshard_gen_ref + t_reshard_ref_train
+        t_reshard = t_reshard_actor_sync
 
         t_step = step_time(t_gen, t_train, t_ref, t_reshard=t_reshard)
 
@@ -111,8 +111,7 @@ class LLMPerformanceModel:
             gen_time_seconds=t_gen,
             train_time_seconds=t_train,
             ref_time_seconds=t_ref,
-            reshard_gen_ref_seconds=t_reshard_gen_ref,
-            reshard_ref_train_seconds=t_reshard_ref_train,
+            reshard_actor_sync_seconds=t_reshard_actor_sync,
             train_breakdown=step_bd,
             memory=memory,
             gen_parallel=gen_parallel,

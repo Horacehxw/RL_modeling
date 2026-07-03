@@ -196,6 +196,30 @@ def test_op_swiglu():
     assert cost.flops == expected
 
 
+def test_op_swiglu_train_fwd_saves_intermediate_activation():
+    """TRAIN_FWD must retain the gate/up/gated intermediates (3·d_ff), not just
+    the h-sized output (regression: #1 activation under-estimation)."""
+    hidden, intermediate, batch_tokens = 4096, 11008, 256
+    fwd = op_swiglu_ffn(hidden, intermediate, batch_tokens, Phase.TRAIN_FWD)
+    assert fwd.output_bytes == pytest.approx(
+        batch_tokens * (hidden + 3 * intermediate) * 2
+    )
+    # inference keeps nothing
+    assert op_swiglu_ffn(hidden, intermediate, batch_tokens, Phase.PREFILL).output_bytes == 0
+
+
+def test_op_gqa_train_fwd_saves_qkv_and_scores():
+    """TRAIN_FWD attention retains QKV projections + softmax scores (a·s² term)."""
+    H, G, d_h, d, b, s = 32, 8, 128, 4096, 2, 512
+    fwd = op_gqa_attention(H, G, d_h, d, b, s, Phase.TRAIN_FWD)
+    d_qo, d_kv = H * d_h, G * d_h
+    expected = (b * s * (d + 2 * d_qo + 2 * d_kv) + b * H * s * s) * 2
+    assert fwd.output_bytes == pytest.approx(expected)
+    # score term dominates for long sequences → grows with seq²
+    long = op_gqa_attention(H, G, d_h, d, b, 4096, Phase.TRAIN_FWD)
+    assert long.output_bytes > 10 * fwd.output_bytes
+
+
 # ---------------------------------------------------------------------------
 # 10. op_moe_ffn
 # ---------------------------------------------------------------------------
@@ -229,6 +253,35 @@ def test_op_moe():
 
     assert cost.flops == expected
     assert cost.flops > routed_flops  # shared + router adds to total
+
+
+def test_op_moe_ep_scales_routed_flops():
+    """With EP, an EP rank does 1/ep of routed compute; router stays global (#4)."""
+    h, d_e, E, top_k, bt = 4096, 2048, 64, 8, 1000
+    c1 = op_moe_ffn(h, d_e, E, 0, 0, top_k, bt, Phase.PREFILL, ep=1)
+    c8 = op_moe_ffn(h, d_e, E, 0, 0, top_k, bt, Phase.PREFILL, ep=8)
+    router = 2 * h * E * bt  # global, unchanged by ep
+    routed1 = 6 * h * d_e * top_k * bt
+    assert c1.flops == pytest.approx(routed1 + router)
+    assert c8.flops == pytest.approx(routed1 / 8 + router)
+    # local experts resident on an ep=8 rank → 1/8 the routed weight
+    assert c8.weight_bytes == pytest.approx(
+        (E // 8) * 3 * h * d_e * 2 + E * h * 2
+    )
+
+
+def test_op_moe_decode_reads_only_topk_experts():
+    """Decode is memory-bound and reads only the top_k activated experts (#8)."""
+    h, d_e, E, top_k, bt = 7168, 2048, 256, 8, 16
+    dec = op_moe_ffn(h, d_e, E, 0, 0, top_k, bt, Phase.DECODE, ep=1)
+    pref = op_moe_ffn(h, d_e, E, 0, 0, top_k, bt, Phase.PREFILL, ep=1)
+    # decode weight-read term = top_k experts (+ router), not all 256
+    io = 2 * bt * h * 2
+    expected_decode_weight = top_k * 3 * h * d_e * 2 + E * h * 2
+    assert dec.mem_rw == pytest.approx(expected_decode_weight + io)
+    assert dec.mem_rw < pref.mem_rw
+    # persistent weight_bytes still covers all resident experts (unchanged)
+    assert dec.weight_bytes == pytest.approx(E * 3 * h * d_e * 2 + E * h * 2)
 
 
 # ---------------------------------------------------------------------------

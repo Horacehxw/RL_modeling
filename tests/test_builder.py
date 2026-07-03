@@ -405,6 +405,52 @@ def test_no_mtp_without_auxiliary(model_cfg, hw, parallel_cfg_tp1, rl_cfg):
     assert not any("mtp" in n for n in names)
 
 
+def test_training_step_builds_embedding_and_lm_head(model_cfg, hw, parallel_cfg_tp1, rl_cfg):
+    """Training build must include the token embedding and the LM head fwd+bwd (#3)."""
+    all_ops = build_training_step(model_cfg, hw, parallel_cfg_tp1, rl_cfg)
+    names = [op.name for op in all_ops]
+    assert "embedding" in names
+    assert "lm_head_fwd" in names and "lm_head_bwd" in names
+    # LM head forward stores the B·s·V logits as a saved activation
+    lm = next(op for op in all_ops if op.name == "lm_head_fwd")
+    assert lm.output_bytes > 0
+    assert lm.weight_bytes > 0
+
+
+def test_pp_embedding_first_lm_head_last_only(model_cfg, hw, rl_cfg):
+    """Embedding lives only on the first PP stage, LM head only on the last (#3)."""
+    from llm_perf.builder import _split_stages
+
+    parallel = ParallelismConfig(tp=8, pp=4, dp=1)
+    stages = _split_stages(model_cfg.get_layers(), 4)
+    mid = build_training_step(
+        model_cfg, hw, parallel, rl_cfg, stage_layers=stages[1],
+        is_first_stage=False, is_last_stage=False,
+    )
+    mid_names = [op.name for op in mid]
+    assert "embedding" not in mid_names
+    assert not any("lm_head" in n for n in mid_names)
+
+
+def test_prefill_batched_per_distinct_prompt(model_cfg, hw, parallel_cfg_tp1):
+    """GRPO prefill is paid per distinct prompt, not per response (#7).
+
+    Holding gen_batch fixed, group_size=8 → 8× fewer distinct prompts → ~8×
+    less (compute-bound) prefill work than group_size=1.
+    """
+    from llm_perf.simulator import simulate
+
+    rl_g1 = WorkloadConfig(group_size=1, gen_batch_size=64,
+                           avg_prompt_len=512, avg_response_len=512)
+    rl_g8 = WorkloadConfig(group_size=8, gen_batch_size=64,
+                           avg_prompt_len=512, avg_response_len=512)
+    pf1, _ = build_generation_step(model_cfg, hw, parallel_cfg_tp1, rl_g1)
+    pf8, _ = build_generation_step(model_cfg, hw, parallel_cfg_tp1, rl_g8)
+    t1 = simulate(pf1).wall_clock_time
+    t8 = simulate(pf8).wall_clock_time
+    assert t1 > 4 * t8
+
+
 # ---------------------------------------------------------------------------
 # Test 19: Hybrid architecture with per-layer configs
 # ---------------------------------------------------------------------------

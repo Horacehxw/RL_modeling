@@ -7,6 +7,7 @@ weight_bytes, and output_bytes.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -468,8 +469,6 @@ def build_layer_ops(
         last_compute_local = len(result) - 1
 
     elif ffn_type == "MoE":
-        ep_num_experts = max(1, layer_cfg.num_experts // ep)
-
         # EP AllToAll dispatch: send tokens to target expert EP ranks
         if ep > 1:
             a2a_dispatch_cost = ops.op_alltoall_dispatch(
@@ -500,13 +499,14 @@ def build_layer_ops(
         ffn_cost = ops.op_moe_ffn(
             hidden_size=d,
             expert_intermediate_size=layer_cfg.expert_intermediate_size,
-            num_experts=ep_num_experts,
+            num_experts=layer_cfg.num_experts,  # global; op divides by ep
             num_shared_experts=layer_cfg.num_shared_experts,
             shared_intermediate_size=layer_cfg.shared_intermediate_size,
             top_k=layer_cfg.top_k,
             batch_tokens=batch_tokens,
             phase=phase,
             dtype_bytes=dtype_bytes,
+            ep=ep,
         )
         ffn_op = SimOp(
             name="ffn_moe",
@@ -706,6 +706,71 @@ def _estimate_param_count(
 
 
 # ---------------------------------------------------------------------------
+# Embedding / LM-head ops (input token embedding + final logit projection)
+# ---------------------------------------------------------------------------
+
+
+def _vocab_shard(model_cfg: ModelConfig, parallel_cfg: ParallelismConfig) -> int:
+    """Per-rank vocabulary size (embedding & LM head are vocab-parallel over TP)."""
+    return max(1, model_cfg.vocab_size // parallel_cfg.tp)
+
+
+def _build_embedding_op(
+    model_cfg, parallel_cfg, hw, batch_tokens, phase, depends_on, name="embedding"
+) -> SimOp:
+    """Input token embedding lookup (first PP stage only).
+
+    A gather over the (vocab-parallel) embedding table; compute is negligible,
+    but it carries the embedding weight and produces the hidden-state input.
+    """
+    d = model_cfg.hidden_size
+    dtype_bytes = model_cfg.dtype_bytes
+    weight_b = _vocab_shard(model_cfg, parallel_cfg) * d * dtype_bytes
+    # gather: read batch_tokens rows of size d + write the embedded output
+    mem_rw = 2 * batch_tokens * d * dtype_bytes
+    output_b = batch_tokens * d * dtype_bytes if phase == Phase.TRAIN_FWD else 0
+    cost = ops.OpCost(flops=0, mem_rw=mem_rw, weight_bytes=weight_b, output_bytes=output_b)
+    return SimOp(
+        name=name,
+        stream="compute",
+        duration=ops.roofline_time(cost, hw, is_large_gemm=False),
+        depends_on=list(depends_on),
+        weight_bytes=weight_b,
+        output_bytes=output_b,
+    )
+
+
+def _build_lm_head_op(
+    model_cfg, parallel_cfg, hw, batch_tokens, phase, depends_on, name="lm_head"
+) -> SimOp:
+    """Final LM head: hidden→vocab logit projection (last PP stage only).
+
+    Dense logit GEMM: forward 2·B·s·h·V, backward 4·B·s·h·V (vocab-parallel,
+    so V is sharded over TP). The forward pass stores the B·s·V logits as a
+    saved activation. This was previously omitted from the training/forward
+    build entirely (only the transformer body + MTP head were built).
+    """
+    d = model_cfg.hidden_size
+    dtype_bytes = model_cfg.dtype_bytes
+    cost = ops.op_linear(
+        in_features=d,
+        out_features=_vocab_shard(model_cfg, parallel_cfg),
+        batch_tokens=batch_tokens,
+        phase=phase,
+        dtype_bytes=dtype_bytes,
+    )
+    weight_b = 0 if phase == Phase.TRAIN_BWD else cost.weight_bytes
+    return SimOp(
+        name=name,
+        stream="compute",
+        duration=ops.roofline_time(cost, hw, is_large_gemm=True),
+        depends_on=list(depends_on),
+        weight_bytes=weight_b,
+        output_bytes=cost.output_bytes,
+    )
+
+
+# ---------------------------------------------------------------------------
 # build_forward_pass
 # ---------------------------------------------------------------------------
 
@@ -718,6 +783,8 @@ def build_forward_pass(
     include_mtp: bool = True,
     name_prefix: str = "",
     stage_layers: Optional[List[LayerConfig]] = None,
+    is_first_stage: bool = True,
+    is_last_stage: bool = True,
 ) -> List[SimOp]:
     """Build SimOps for a forward-pass-only (no backward, no DP sync, no optimizer).
 
@@ -728,6 +795,9 @@ def build_forward_pass(
     include_mtp: Whether to include MTP head forward ops.
     name_prefix: Prefix for op names to disambiguate (e.g. "ref_").
     stage_layers: Optional per-stage layer list. If None, uses _split_stages()[0].
+    is_first_stage / is_last_stage: PP stage position — the token embedding is
+        built on the first stage and the LM head on the last stage (both True
+        for pp=1).
     """
     all_layers = model_cfg.get_layers()
     _validate_parallelism(all_layers, parallel_cfg)
@@ -744,6 +814,15 @@ def build_forward_pass(
 
     all_ops: List[SimOp] = []
     prev_dep: Optional[int] = None
+
+    # ------ Input embedding (first stage) --------------------------------------
+    if is_first_stage:
+        embed = _build_embedding_op(
+            model_cfg, parallel_cfg, hw, batch * local_seq_len,
+            Phase.TRAIN_FWD, depends_on=[],
+        )
+        all_ops.append(embed)
+        prev_dep = len(all_ops) - 1
 
     # ------ Forward pass -------------------------------------------------------
     for layer_cfg in stage_layers:
@@ -763,6 +842,15 @@ def build_forward_pass(
         all_ops.extend(layer_ops)
         if layer_ops:
             prev_dep = len(all_ops) - 1
+
+    # ------ LM head (last stage) ----------------------------------------------
+    if is_last_stage:
+        lm_head = _build_lm_head_op(
+            model_cfg, parallel_cfg, hw, batch * local_seq_len,
+            Phase.TRAIN_FWD, depends_on=[prev_dep] if prev_dep is not None else [],
+        )
+        all_ops.append(lm_head)
+        prev_dep = len(all_ops) - 1
 
     # ------ MTP head (forward only) -------------------------------------------
     if include_mtp:
@@ -809,12 +897,19 @@ def build_training_step(
     parallel_cfg: ParallelismConfig,
     rl_cfg: WorkloadConfig,
     stage_layers: Optional[List[LayerConfig]] = None,
+    is_first_stage: bool = True,
+    is_last_stage: bool = True,
 ) -> List[SimOp]:
     """Build SimOps for one full training micro-step (forward + backward + DP sync + optim).
 
     Parameters
     ----------
     stage_layers: Optional per-stage layer list. If None, uses _split_stages()[0].
+    is_first_stage / is_last_stage: PP stage position — the token embedding is
+        built (fwd) on the first stage and the LM head (fwd+bwd) on the last
+        stage. Both default True (pp=1). Previously neither was built at all,
+        so the dense logit GEMM (2/4·B·s·h·V) and its B·s·V activation were
+        unaccounted.
     """
     all_layers = model_cfg.get_layers()
     _validate_parallelism(all_layers, parallel_cfg)
@@ -836,6 +931,15 @@ def build_training_step(
     # Dependency chain: track the global index of the last op in the main sequence
     prev_dep: Optional[int] = None
 
+    # ------ Input embedding (first stage) --------------------------------------
+    if is_first_stage:
+        embed = _build_embedding_op(
+            model_cfg, parallel_cfg, hw, batch * local_seq_len,
+            Phase.TRAIN_FWD, depends_on=[],
+        )
+        all_ops.append(embed)
+        prev_dep = len(all_ops) - 1
+
     # ------ Forward pass -------------------------------------------------------
     for layer_cfg in stage_layers:
         offset = len(all_ops)
@@ -855,6 +959,16 @@ def build_training_step(
         all_ops.extend(layer_ops)
         if layer_ops:
             prev_dep = len(all_ops) - 1
+
+    # ------ LM head (forward, last stage) -------------------------------------
+    if is_last_stage:
+        lm_head_fwd = _build_lm_head_op(
+            model_cfg, parallel_cfg, hw, batch * local_seq_len,
+            Phase.TRAIN_FWD, depends_on=[prev_dep] if prev_dep is not None else [],
+            name="lm_head_fwd",
+        )
+        all_ops.append(lm_head_fwd)
+        prev_dep = len(all_ops) - 1
 
     # ------ MTP head (forward) ------------------------------------------------
     mtp_depth = 0
@@ -902,6 +1016,16 @@ def build_training_step(
         all_ops.append(mtp_bwd)
         prev_dep = len(all_ops) - 1
 
+    # ------ LM head (backward, last stage) ------------------------------------
+    if is_last_stage:
+        lm_head_bwd = _build_lm_head_op(
+            model_cfg, parallel_cfg, hw, batch * local_seq_len,
+            Phase.TRAIN_BWD, depends_on=[prev_dep] if prev_dep is not None else [],
+            name="lm_head_bwd",
+        )
+        all_ops.append(lm_head_bwd)
+        prev_dep = len(all_ops) - 1
+
     # ------ Backward pass (reversed layers) ------------------------------------
     for layer_cfg in reversed(stage_layers):
         offset = len(all_ops)
@@ -923,6 +1047,13 @@ def build_training_step(
 
     # ------ DP gradient sync ---------------------------------------------------
     param_count = _estimate_param_count(model_cfg, parallel_cfg, stage_layers)
+    # Embedding (first stage) and LM head (last stage) params also need syncing;
+    # both are vocab-parallel, so per-rank each holds vocab_shard * hidden.
+    vocab_shard = _vocab_shard(model_cfg, parallel_cfg)
+    if is_first_stage:
+        param_count += vocab_shard * model_cfg.hidden_size
+    if is_last_stage:
+        param_count += vocab_shard * model_cfg.hidden_size
     if dp > 1:
         grad_bytes = param_count * dtype_bytes  # gradient same dtype as weights
 
@@ -995,7 +1126,15 @@ def build_generation_step(
     if stage_layers is None:
         stage_layers = _split_stages(all_layers, pp)[0]
 
-    batch = rl_cfg.gen_batch_size / parallel_cfg.dp
+    # GRPO group-aware batching: each prompt is sampled group_size times, so a
+    # gen_batch of B responses covers only ceil(B/group_size) distinct prompts.
+    # Prefill is paid once per distinct prompt (shared prefix), decode per
+    # response. Using gen_batch_size for prefill would overestimate it by
+    # ~group_size×.
+    group_size = max(1, rl_cfg.group_size)
+    decode_batch = rl_cfg.gen_batch_size / parallel_cfg.dp
+    distinct_prompts = math.ceil(rl_cfg.gen_batch_size / group_size)
+    prefill_batch = distinct_prompts / parallel_cfg.dp
     prompt_len = rl_cfg.avg_prompt_len
     kv_len = rl_cfg.avg_prompt_len + rl_cfg.avg_response_len
 
@@ -1010,7 +1149,7 @@ def build_generation_step(
             model_cfg=model_cfg,
             parallel_cfg=parallel_cfg,
             hw=hw,
-            batch=batch,
+            batch=prefill_batch,
             seq_len=prompt_len,
             phase=Phase.PREFILL,
             kv_len=None,
@@ -1033,7 +1172,7 @@ def build_generation_step(
             model_cfg=model_cfg,
             parallel_cfg=parallel_cfg,
             hw=hw,
-            batch=batch,
+            batch=decode_batch,
             seq_len=1,
             phase=Phase.DECODE,
             kv_len=kv_len,

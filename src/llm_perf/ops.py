@@ -196,9 +196,15 @@ def op_gqa_attention(
     if phase == Phase.DECODE:
         mem_rw += batch * L * 2 * d_kv * dtype_bytes
 
-    # Output activation kept for backward
+    # Activations saved for backward (Korthikanti et al., arXiv:2205.05198):
+    # block input (h), Q/K/V projections (d_qo + 2·d_kv), attention context
+    # (d_qo), plus the softmax scores (a·s² per batch — the 5as²b term). With
+    # FlashAttention / recompute_attention the score term is not stored
+    # (dropped in model._train_activation_gb). Previously only h was counted.
     if phase == Phase.TRAIN_FWD:
-        output_b = batch_tokens * d * dtype_bytes
+        proj_act = batch_tokens * (d + 2 * d_qo + 2 * d_kv)
+        score_act = batch * H * seq_len * seq_len
+        output_b = (proj_act + score_act) * dtype_bytes
     else:
         output_b = 0
 
@@ -290,8 +296,13 @@ def op_swa_attention(
     if phase == Phase.DECODE:
         mem_rw += batch * L * 2 * d_kv * dtype_bytes
 
+    # Saved activations for backward (see op_gqa_attention); the softmax scores
+    # are bounded by the sliding window (min(seq_len, window_size)).
     if phase == Phase.TRAIN_FWD:
-        output_b = batch_tokens * d * dtype_bytes
+        score_len = min(seq_len, window_size)
+        proj_act = batch_tokens * (d + 2 * d_qo + 2 * d_kv)
+        score_act = batch * H * seq_len * score_len
+        output_b = (proj_act + score_act) * dtype_bytes
     else:
         output_b = 0
 
@@ -383,7 +394,14 @@ def op_mla_attention(
         mem_rw += batch * L * (d_c + r) * dtype_bytes
 
     if phase == Phase.TRAIN_FWD:
-        output_b = query_tokens * d * dtype_bytes
+        # Training MLA does not absorb weights, so Q/K/V are materialized at
+        # full head dim (num_heads·head_dim each). Saved: block input (h), the
+        # Q/K/V tensors (3·num_heads·head_dim), and the softmax scores
+        # (a·s² per batch). Previously only the h-sized output was counted.
+        d_qkv = num_heads * head_dim
+        proj_act = query_tokens * (d + 3 * d_qkv)
+        score_act = batch * num_heads * seq_len * seq_len
+        output_b = (proj_act + score_act) * dtype_bytes
     else:
         output_b = 0
 
@@ -588,7 +606,15 @@ def op_dsa_attention(
         mem_rw += kv_read
 
     if phase == Phase.TRAIN_FWD:
-        output_b = query_tokens * H * dtype_bytes
+        # Saved activations for backward: block input (H), Q projection
+        # (Nq·d_h), the compressed KV latent (c_kv), and the sparse attention
+        # scores (compressed/top-k entries plus the SWA window). Previously
+        # only the H-sized output was counted.
+        n_attend = topk if use_index else S_comp
+        swa_len = min(seq_len, W) if W > 0 else 0
+        proj_act = query_tokens * (H + Nq * d_h + c_kv)
+        score_act = batch * Nq * seq_len * (n_attend + swa_len)
+        output_b = (proj_act + score_act) * dtype_bytes
     else:
         output_b = 0
 
@@ -658,7 +684,12 @@ def op_swiglu_ffn(
     )
 
     if phase == Phase.TRAIN_FWD:
-        output_b = batch_tokens * hidden_size * dtype_bytes
+        # Activations saved for backward (Korthikanti et al., arXiv:2205.05198):
+        # the block input (h) plus the gate, up, and SiLU-gated products, each
+        # at the (TP-sharded) intermediate size — i.e. 3·d_ff. This dominates
+        # the layer's stored-activation footprint and was previously omitted
+        # (only h was counted), causing large under-estimation.
+        output_b = batch_tokens * (hidden_size + 3 * intermediate_size) * dtype_bytes
     else:
         output_b = 0
 
@@ -680,14 +711,30 @@ def op_moe_ffn(
     batch_tokens: int,
     phase: Phase,
     dtype_bytes: int = 2,
+    ep: int = 1,
 ) -> OpCost:
-    """MoE FFN. FLOPs = 6·d·d_e·top_k + 6·d·d_s·n_shared. Ref: DeepSeek-V3."""
-    routed_flops = 6 * hidden_size * expert_intermediate_size * top_k * batch_tokens
+    """MoE FFN. FLOPs = 6·d·d_e·top_k + 6·d·d_s·n_shared. Ref: DeepSeek-V3.
+
+    ``num_experts`` is the GLOBAL number of routed experts; ``ep`` is the
+    expert-parallel degree. With EP, this rank holds num_experts/ep experts
+    and processes only its share (~batch_tokens·top_k/ep) of the routed
+    expert compute, while the router still scores all global experts.
+    """
+    local_experts = max(1, num_experts // ep)
+
+    # Routed expert compute: total routed work = batch_tokens·top_k experts;
+    # an EP rank does 1/ep of that (each of the top_k picks lands on this
+    # rank's experts with probability ~1/ep under balanced routing).
+    routed_flops = (
+        6 * hidden_size * expert_intermediate_size * top_k * batch_tokens / ep
+    )
     shared_flops = (
         6 * hidden_size * shared_intermediate_size * num_shared_experts * batch_tokens
         if num_shared_experts > 0
         else 0
     )
+    # Router (gating) scores every GLOBAL expert on every token, replicated
+    # on each EP rank.
     router_flops = 2 * hidden_size * num_experts * batch_tokens
 
     fwd_flops = routed_flops + shared_flops + router_flops
@@ -697,9 +744,9 @@ def op_moe_ffn(
     else:
         flops = fwd_flops
 
-    # Routed expert weights (all experts loaded to device in MoE)
+    # Routed expert weights resident on this EP rank (local experts only).
     routed_weight_b = (
-        num_experts * 3 * hidden_size * expert_intermediate_size * dtype_bytes
+        local_experts * 3 * hidden_size * expert_intermediate_size * dtype_bytes
     )
     shared_weight_b = (
         num_shared_experts * 3 * hidden_size * shared_intermediate_size * dtype_bytes
@@ -709,14 +756,40 @@ def op_moe_ffn(
     router_weight_b = num_experts * hidden_size * dtype_bytes
     weight_b = routed_weight_b + shared_weight_b + router_weight_b
 
+    if phase == Phase.DECODE:
+        # Decode is memory-bound: only the top_k activated experts' weights are
+        # read per step (bounded by the experts resident on this EP rank), not
+        # all local experts. Ref: DeepSeek-V3 inference (256 experts, top_k=8).
+        active_experts = min(top_k, local_experts)
+        weight_read = (
+            active_experts * 3 * hidden_size * expert_intermediate_size * dtype_bytes
+            + shared_weight_b
+            + router_weight_b
+        )
+    else:
+        # Prefill / training read all resident expert weights (compute-bound).
+        weight_read = weight_b
+
     mem_rw = (
-        weight_b
+        weight_read
         + batch_tokens * hidden_size * dtype_bytes  # read input
         + batch_tokens * hidden_size * dtype_bytes  # write output
     )
 
     if phase == Phase.TRAIN_FWD:
-        output_b = batch_tokens * hidden_size * dtype_bytes
+        # Activations saved for backward: block input (h) plus the gate/up/
+        # SiLU-gated products (3·d_e) along each token's top_k routed expert
+        # paths (this EP rank's ~1/ep share), and the shared-expert
+        # intermediates. Previously only the h-sized output was counted.
+        routed_act = 3 * expert_intermediate_size * top_k * batch_tokens / ep
+        shared_act = (
+            3 * shared_intermediate_size * num_shared_experts * batch_tokens
+            if num_shared_experts > 0
+            else 0
+        )
+        output_b = (
+            batch_tokens * hidden_size + routed_act + shared_act
+        ) * dtype_bytes
     else:
         output_b = 0
 

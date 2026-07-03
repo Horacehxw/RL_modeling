@@ -97,6 +97,18 @@ def test_parallelism_config_total_devices():
     assert p.total_devices == 128
 
 
+def test_parallelism_config_total_devices_ep_carved_from_dp():
+    """EP is carved from DP/CP (ep | dp*cp), so it does NOT add devices (#9).
+
+    Regression guard for examples/demo_rl.py: gen TP4·PP1·EP8·DP64 = 256
+    devices (EP8 carved from DP64), not 2048.
+    """
+    p = ParallelismConfig(tp=4, pp=1, dp=64, cp=1, ep=8)
+    assert p.total_devices == 4 * 1 * 64 * 1  # 256, EP does not multiply
+    # train TP4·PP16·EP2·DP1·CP4 = 256 (EP2 carved from DP1*CP4=4)
+    assert ParallelismConfig(tp=4, pp=16, dp=1, cp=4, ep=2).total_devices == 256
+
+
 def test_parallelism_config_defaults():
     p = ParallelismConfig()
     assert p.total_devices == 1

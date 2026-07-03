@@ -10,6 +10,7 @@ from llm_perf._stage_utils import (
     _compute_pp_p2p_time_fwd,
     _cpu_offload_transfer_time,
     _pp_bubble_time,
+    _num_micro_batches,
 )
 from llm_perf.inference import generation_time               # re-export
 from llm_perf.training import pretraining_time               # re-export
@@ -59,9 +60,11 @@ def rl_training_time(model_cfg, hw, parallel_cfg, rl_cfg):
     # --- 3. Policy update: delegate to pretraining_time ---
     _, train_sim, pretrain_bd = pretraining_time(model_cfg, hw, parallel_cfg, rl_cfg)
 
-    # Scale RL-specific forward passes by number of micro-batches
-    t_reward_fwd *= rl_cfg.train_batch_size / parallel_cfg.dp
-    t_old_fwd *= rl_cfg.train_batch_size / parallel_cfg.dp
+    # Scale RL-specific forward passes by number of micro-batches per DP rank.
+    # One sim = one micro-batch, so this is train_batch_size/(dp*mbs).
+    num_micro_batches = _num_micro_batches(rl_cfg, parallel_cfg)
+    t_reward_fwd *= num_micro_batches
+    t_old_fwd *= num_micro_batches
 
     # Extra PP P2P from reward and old_logprob forwards
     t_pp_p2p_extra = t_pp_p2p_reward + t_pp_p2p_old
@@ -115,6 +118,12 @@ def ref_time(model_cfg, hw, parallel_cfg, rl_cfg):
     """Total reference time in seconds. Returns (total_time, sim_result).
     """
 
+    # Ref computes log-probs for every generated response
+    # (train_batch_size * group_size samples per DP rank). One sim covers one
+    # micro-batch, so the number of forward micro-batches is that sample count
+    # divided by train_micro_batch_size.
+    ref_micro_batches = _num_micro_batches(rl_cfg, parallel_cfg) * rl_cfg.group_size
+
     # --- 1. Reference model forward (if enabled) ---
     t_ref_fwd = 0.0
     ref_sim = None
@@ -124,16 +133,16 @@ def ref_time(model_cfg, hw, parallel_cfg, rl_cfg):
         t_ref_fwd, ref_sim = _simulate_slowest_stage(
             build_forward_pass, model_cfg, hw, parallel_cfg, rl_cfg, name_prefix="ref_"
         )
-        t_pp_p2p_ref = _compute_pp_p2p_time_fwd(model_cfg, hw, parallel_cfg, rl_cfg.train_batch_size * rl_cfg.group_size / parallel_cfg.dp, rl_cfg.avg_prompt_len + rl_cfg.avg_response_len)
+        t_pp_p2p_ref = _compute_pp_p2p_time_fwd(model_cfg, hw, parallel_cfg, ref_micro_batches, rl_cfg.avg_prompt_len + rl_cfg.avg_response_len)
         # CPU offload: add weight transfer time (CPU → GPU before forward)
         if rl_cfg.ref_offload_cpu:
             t_ref_offload = _cpu_offload_transfer_time(ref_sim.weight_bytes, hw)
 
-    t_ref_fwd *= rl_cfg.train_batch_size * rl_cfg.group_size / parallel_cfg.dp
+    t_ref_fwd *= ref_micro_batches
 
     # PP bubble: ref forward runs N micro-batches through the pipeline,
     # incurring one bubble per pipeline execution.
-    M_ref = rl_cfg.train_batch_size * rl_cfg.group_size / parallel_cfg.dp
+    M_ref = ref_micro_batches
     t_ref_non_bubble = t_ref_fwd + t_pp_p2p_ref + t_ref_offload
     t_ref_bubble = _pp_bubble_time(t_ref_non_bubble, parallel_cfg, M_ref)
 

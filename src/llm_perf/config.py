@@ -255,6 +255,10 @@ class ParallelismConfig(BaseModel):
 
     @property
     def total_devices(self) -> int:
+        # EP is carved out of the DP/CP ranks (Megatron-style: ep | dp*cp), so
+        # it does NOT add devices — the world size is tp*pp*dp*cp. This matches
+        # the deployment convention used throughout (e.g. examples/demo_rl.py:
+        # gen TP4·PP1·EP8·DP64 = 256 devices, with EP8 carved from DP64).
         return self.tp * self.pp * self.dp * self.cp
 
 

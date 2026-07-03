@@ -29,14 +29,16 @@ def effective_response_len(
     return avg
 
 
-def _build_prefill_ops(model_cfg, hw, parallel_cfg, rl_cfg, stage_layers=None):
+def _build_prefill_ops(model_cfg, hw, parallel_cfg, rl_cfg, stage_layers=None, **_):
+    # **_ swallows PP stage-position flags (is_first_stage/is_last_stage) that
+    # _simulate_slowest_stage passes; generation does not build embedding/LM-head.
     prefill_ops, _ = build_generation_step(
         model_cfg, hw, parallel_cfg, rl_cfg, stage_layers=stage_layers
     )
     return prefill_ops
 
 
-def _build_decode_ops(model_cfg, hw, parallel_cfg, rl_cfg, stage_layers=None):
+def _build_decode_ops(model_cfg, hw, parallel_cfg, rl_cfg, stage_layers=None, **_):
     _, decode_ops = build_generation_step(
         model_cfg, hw, parallel_cfg, rl_cfg, stage_layers=stage_layers
     )

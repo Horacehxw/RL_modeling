@@ -156,12 +156,12 @@ def op_gqa_attention(
     d_qo = H * head_dim  # Q/O output dim (TP-partitioned via num_heads)
     d_kv = G * head_dim  # KV output dim (TP-partitioned via num_kv_heads)
 
-    # Effective KV length for attention computation
-    if phase in (Phase.DECODE,):
-        L = kv_len if kv_len is not None else seq_len
-        # For decode, query seq_len=1 but batch_tokens=batch*seq_len (seq_len=1 typically)
-    else:
-        L = seq_len  # prefill/train: attend to self
+    # Effective KV length = the context each query attends to. When kv_len is
+    # given it is used directly: for decode it is the cache length; for
+    # prefill/training under context parallelism the caller passes the full
+    # (un-sharded) sequence so CP-local queries attend to the whole context.
+    # Without kv_len, L falls back to the local seq_len (self-attention).
+    L = kv_len if kv_len is not None else seq_len
 
     # Projection FLOPs: Q(2*d*d_qo) + K(2*d*d_kv) + V(2*d*d_kv) + O(2*d_qo*d)
     proj_flops = (
@@ -203,7 +203,7 @@ def op_gqa_attention(
     # (dropped in model._train_activation_gb). Previously only h was counted.
     if phase == Phase.TRAIN_FWD:
         proj_act = batch_tokens * (d + 2 * d_qo + 2 * d_kv)
-        score_act = batch * H * seq_len * seq_len
+        score_act = batch * H * seq_len * L  # queries (seq_len) × keys (L)
         output_b = (proj_act + score_act) * dtype_bytes
     else:
         output_b = 0
@@ -262,11 +262,10 @@ def op_swa_attention(
     d_qo = H * head_dim  # Q/O output dim (TP-partitioned via num_heads)
     d_kv = G * head_dim  # KV output dim (TP-partitioned via num_kv_heads)
 
-    # Effective KV length capped by window size
-    if phase == Phase.DECODE:
-        L = min(kv_len if kv_len is not None else seq_len, window_size)
-    else:
-        L = min(seq_len, window_size)
+    # Effective KV length capped by the sliding window. kv_len (when given) is
+    # the cache length (decode) or, under context parallelism, the full
+    # (un-sharded) context; queries attend to at most `window_size` of it.
+    L = min(kv_len if kv_len is not None else seq_len, window_size)
 
     # Projection FLOPs: Q(2*d*d_qo) + K(2*d*d_kv) + V(2*d*d_kv) + O(2*d_qo*d)
     proj_flops = (
@@ -299,9 +298,8 @@ def op_swa_attention(
     # Saved activations for backward (see op_gqa_attention); the softmax scores
     # are bounded by the sliding window (min(seq_len, window_size)).
     if phase == Phase.TRAIN_FWD:
-        score_len = min(seq_len, window_size)
         proj_act = batch_tokens * (d + 2 * d_qo + 2 * d_kv)
-        score_act = batch * H * seq_len * score_len
+        score_act = batch * H * seq_len * L  # queries × windowed keys (L)
         output_b = (proj_act + score_act) * dtype_bytes
     else:
         output_b = 0
@@ -339,7 +337,9 @@ def op_mla_attention(
         # decode: 1 query token per batch item
         query_tokens = batch
     else:
-        L = seq_len
+        # Under CP the caller passes the full (un-sharded) context as kv_len so
+        # local queries attend to the whole sequence; else L = local seq_len.
+        L = kv_len if kv_len is not None else seq_len
         query_tokens = batch_tokens
 
     if phase in (Phase.TRAIN_FWD, Phase.TRAIN_BWD):
@@ -400,7 +400,7 @@ def op_mla_attention(
         # (a·s² per batch). Previously only the h-sized output was counted.
         d_qkv = num_heads * head_dim
         proj_act = query_tokens * (d + 3 * d_qkv)
-        score_act = batch * num_heads * seq_len * seq_len
+        score_act = batch * num_heads * seq_len * L  # queries (seq_len) × keys (L)
         output_b = (proj_act + score_act) * dtype_bytes
     else:
         output_b = 0
@@ -478,11 +478,17 @@ def op_dsa_attention(
         L = kv_len if kv_len is not None else seq_len
         query_tokens = batch
     else:
-        L = seq_len
+        # Under CP the caller passes the full (un-sharded) context as kv_len so
+        # local queries attend to the whole (compressed) context.
+        L = kv_len if kv_len is not None else seq_len
         query_tokens = batch * seq_len
 
-    S = seq_len  # for prefill/train, this is the full sequence
+    S = seq_len            # local query sequence (this rank's shard under CP)
+    S_kv = L               # full KV context attended (= S without CP)
+    # compressed-token counts: this rank's LOCAL KV shard (for its own KV
+    # compression) vs the FULL context the queries attend to.
     S_comp = S // compress_ratio if compress_ratio > 0 else S
+    S_comp_kv = S_kv // compress_ratio if compress_ratio > 0 else S_kv
 
     # ---- 1. Projection FLOPs (all phases) ----
     # Q down: d -> qlr
@@ -525,12 +531,13 @@ def op_dsa_attention(
         idx_coeff = 1.0
         if phase in (Phase.PREFILL, Phase.TRAIN_FWD, Phase.TRAIN_BWD):
             index_flops += idx_coeff * (8 * batch * S * H * idx_hd + (14 * g - 1) * idx_hd * batch * S_comp)
-            # Index score computation for prefill
+            # Index score computation for prefill: local queries (S) score the
+            # full-context compressed keys (S_comp_kv), not just the local shard.
             index_flops += (
-                batch * idx_nh * S * S_comp * idx_hd * 2  # QK^T
-                + batch * idx_nh * S * S_comp              # softmax
-                + batch * idx_nh * S * S_comp * 3          # top-k selection
-                + batch * S * S_comp * math.log(max(S, 2))  # argsort overhead
+                batch * idx_nh * S * S_comp_kv * idx_hd * 2  # QK^T
+                + batch * idx_nh * S * S_comp_kv              # softmax
+                + batch * idx_nh * S * S_comp_kv * 3          # top-k selection
+                + batch * S * S_comp_kv * math.log(max(S_comp_kv, 2))  # argsort overhead
             )
         elif phase == Phase.DECODE:
             aligned = (kv_len is not None and kv_len % compress_ratio == 0)
@@ -554,17 +561,20 @@ def op_dsa_attention(
             swa_L = min(L, W)
             swa_flops = 2 * batch * Nq * 1 * swa_L * kv_dim * 2 * 1.3
         else:
-            swa_L = min(S, W)
+            swa_L = min(S_kv, W)  # window over the full context (CP-aware)
             swa_flops = 2 * batch * Nq * S * swa_L * kv_dim * 2 * 1.3
 
     # ---- 5. Compressed Attention FLOPs ----
     # Only when compress_ratio > 1 (C4A or C128A); ratio=1 means SWA-only
     ca_flops = 0.0
     if compress_ratio > 1 and c_kv > 0:
-        n_attend = topk if use_index else S_comp
         if phase == Phase.DECODE:
+            n_attend = topk if use_index else S_comp
             ca_flops = 2 * batch * Nq * 1 * n_attend * c_kv * 2 * 1.3
         else:
+            # Prefill/train: attend to top-k (C4A) or the FULL compressed
+            # context (C128A, S_comp_kv), not just the local shard.
+            n_attend = topk if use_index else S_comp_kv
             ca_flops = 2 * batch * Nq * S * n_attend * c_kv * 2 * 1.3
 
     fwd_flops = proj_flops + comp_flops + index_flops + swa_flops + ca_flops
@@ -610,8 +620,8 @@ def op_dsa_attention(
         # (Nq·d_h), the compressed KV latent (c_kv), and the sparse attention
         # scores (compressed/top-k entries plus the SWA window). Previously
         # only the H-sized output was counted.
-        n_attend = topk if use_index else S_comp
-        swa_len = min(seq_len, W) if W > 0 else 0
+        n_attend = topk if use_index else S_comp_kv
+        swa_len = min(S_kv, W) if W > 0 else 0
         proj_act = query_tokens * (H + Nq * d_h + c_kv)
         score_act = batch * Nq * seq_len * (n_attend + swa_len)
         output_b = (proj_act + score_act) * dtype_bytes
@@ -1076,9 +1086,20 @@ def op_ring_cp(
     cp_size: int,
     kv_dim: int,
     dtype_bytes: int = 2,
+    phase: Phase | None = None,
 ) -> OpCost:
-    """Ring CP. 2 × (S/CP) × d_kv × bytes × (CP-1). Ref: parent spec §4.4."""
+    """Ring context-parallel KV exchange.
+
+    Forward: keep Q local and rotate K,V around the ring in (CP-1) steps —
+        per-rank volume = 2 × (S/CP) × d_kv × (CP-1)   (the 2 = K and V).
+    Backward: ring attention re-circulates K,V AND circulates the gradients
+        dK,dV to accumulate them across ranks (dQ is accumulated locally), so
+        the backward volume is ~2× the forward. Ref: Ring Attention
+        (Liu et al., arXiv:2310.01889); Megatron-LM context parallelism.
+    """
     if cp_size <= 1:
         return OpCost()
     comm_b = 2 * (seq_len / cp_size) * kv_dim * dtype_bytes * (cp_size - 1)
+    if phase == Phase.TRAIN_BWD:
+        comm_b *= 2  # KV re-circulation + dK/dV gradient circulation
     return OpCost(comm_bytes=comm_b)

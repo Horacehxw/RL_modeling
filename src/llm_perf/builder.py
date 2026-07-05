@@ -101,6 +101,18 @@ def _is_intra_node(group_size: int, hw: HardwareConfig) -> bool:
     return group_size <= hw.devices_per_node
 
 
+def _cp_is_intra_node(tp: int, cp: int, hw: HardwareConfig) -> bool:
+    """Whether a CP (context-parallel) group stays within one node.
+
+    With the standard TP-innermost rank layout, CP ranks are strided by tp, so
+    a cp-member group occupies tp*cp device slots and is intra-node only when
+    tp*cp <= devices_per_node. Checking cp alone (as _is_intra_node does)
+    wrongly treats e.g. tp=4, cp=4 (=16 slots > 8/node) as intra-node and
+    charges the KV ring at NVLink/HCCS bandwidth instead of inter-node.
+    """
+    return tp * cp <= hw.devices_per_node
+
+
 _COLLECTIVE_OPS = {
     "allreduce": (ops.op_allreduce, "ring"),
     "allgather": (ops.op_allgather, "ring_half"),
@@ -223,8 +235,13 @@ def build_layer_ops(
         )
         result.append(ag_attn)
 
+    # Op feeding the attention block (SP AllGather or norm1). Both the CP ring
+    # and the attention compute hang off this, so they run concurrently.
+    pre_attn_idx = _idx(len(result) - 1)
+
     # ---- CP Ring comm (before attention) -------------------------------------
     # CP Ring operates on the full CP-local sequence (after SP AllGather if SP is on).
+    cp_ring_idx = None
     if cp > 1:
         attn_type = layer_cfg.attention
         if attn_type == "MLA":
@@ -237,7 +254,7 @@ def build_layer_ops(
         else:
             kv_dim = layer_cfg.num_kv_heads * layer_cfg.head_dim
 
-        cp_cost = ops.op_ring_cp(seq_len, cp, kv_dim, dtype_bytes)
+        cp_cost = ops.op_ring_cp(seq_len, cp, kv_dim, dtype_bytes, phase=phase)
         cp_ring = SimOp(
             name="cp_ring_kv",
             stream="cp_comm",
@@ -245,18 +262,29 @@ def build_layer_ops(
                 cp_cost,
                 hw,
                 group_size=cp,
-                is_intra_node=_is_intra_node(cp, hw),
+                is_intra_node=_cp_is_intra_node(tp, cp, hw),
                 algorithm="ring_half",
             ),
-            depends_on=[_idx(len(result) - 1)],  # depends on SP AG or norm1
+            depends_on=[pre_attn_idx],  # depends on SP AG or norm1
             weight_bytes=0,
             output_bytes=0,
             comm_bytes=cp_cost.comm_bytes,
         )
         result.append(cp_ring)
+        cp_ring_idx = _idx(len(result) - 1)
 
     # ---- 1. Attention -------------------------------------------------------
     attn_type = layer_cfg.attention
+
+    # Under CP, ring attention gathers the whole sequence's KV, so each rank's
+    # CP-local queries attend to the FULL context. For prefill/training we pass
+    # the full (un-sharded) sequence length as the attention kv_len (queries
+    # stay CP-local via seq_len=local_seq_len); decode keeps its cache length;
+    # without CP, kv_len is unchanged (None for prefill/train).
+    if cp > 1 and phase in (Phase.PREFILL, Phase.TRAIN_FWD, Phase.TRAIN_BWD):
+        attn_kv_len = seq_len  # full context = local_seq_len * cp
+    else:
+        attn_kv_len = kv_len
 
     if attn_type in ("GQA", "MHA"):
         tp_num_heads = layer_cfg.num_heads // tp
@@ -269,7 +297,7 @@ def build_layer_ops(
             batch=batch,
             seq_len=local_seq_len,
             phase=phase,
-            kv_len=kv_len,
+            kv_len=attn_kv_len,
             dtype_bytes=dtype_bytes,
         )
     elif attn_type == "SWA":
@@ -284,7 +312,7 @@ def build_layer_ops(
             seq_len=local_seq_len,
             phase=phase,
             window_size=layer_cfg.window_size,
-            kv_len=kv_len,
+            kv_len=attn_kv_len,
             dtype_bytes=dtype_bytes,
         )
     elif attn_type == "MLA":
@@ -299,7 +327,7 @@ def build_layer_ops(
             batch=batch,
             seq_len=local_seq_len,
             phase=phase,
-            kv_len=kv_len,
+            kv_len=attn_kv_len,
             dtype_bytes=dtype_bytes,
         )
     elif attn_type == "DSA":
@@ -322,14 +350,18 @@ def build_layer_ops(
             batch=batch,
             seq_len=local_seq_len,
             phase=phase,
-            kv_len=kv_len,
+            kv_len=attn_kv_len,
             dtype_bytes=dtype_bytes,
             rope_dim=layer_cfg.rope_dim,
         )
     else:
         raise ValueError(f"Unknown attention type: {attn_type}")
 
-    attn_dep_idx = _idx(len(result) - 1)  # depends on CP ring / SP AG / norm1
+    # Attention depends on the pre-attention op (NOT the CP ring), so its
+    # compute overlaps the KV ring exchange — ring attention interleaves the
+    # per-block compute with receiving the next KV block. The cp_attn_join
+    # below reconverges the two branches at max(compute, comm).
+    attn_dep_idx = pre_attn_idx  # SP AG / norm1 (CP ring runs concurrently)
     attn_is_large_gemm = attn_type != "DSA"  # DSA uses small_gemm for mixed cube+vec ops
     attn_op = SimOp(
         name=f"attention_{attn_type.lower()}",
@@ -340,6 +372,21 @@ def build_layer_ops(
         output_bytes=attn_cost.output_bytes,
     )
     result.append(attn_op)
+
+    # ---- CP overlap join -----------------------------------------------------
+    # Reconverge the attention-compute and CP-ring-comm branches: downstream
+    # ops wait for max(attention, cp_ring), modelling comm/compute overlap
+    # instead of serial comm + compute. Zero-cost barrier on the compute stream.
+    if cp_ring_idx is not None:
+        cp_join = SimOp(
+            name="cp_attn_join",
+            stream="compute",
+            duration=0.0,
+            depends_on=[_idx(len(result) - 1), cp_ring_idx],
+            weight_bytes=0,
+            output_bytes=0,
+        )
+        result.append(cp_join)
 
     # ---- 1b. Lightning Index AllReduce (DSA C4A only, when TP > 1) ----------
     if attn_type == "DSA" and layer_cfg.compress_ratio == 4 and tp > 1:

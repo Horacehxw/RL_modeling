@@ -208,6 +208,21 @@ def test_op_swiglu_train_fwd_saves_intermediate_activation():
     assert op_swiglu_ffn(hidden, intermediate, batch_tokens, Phase.PREFILL).output_bytes == 0
 
 
+def test_op_gqa_train_attends_to_full_context_via_kv_len():
+    """In prefill/training, kv_len sets the attended context length (the full
+    sequence under CP), so the attention-matrix FLOPs scale with kv_len, not
+    the local seq_len (regression: CP attention was computed over local keys)."""
+    H, G, d_h, d, b, s = 32, 8, 128, 4096, 2, 1024
+    local = op_gqa_attention(H, G, d_h, d, b, s, Phase.TRAIN_FWD)                # keys = s
+    full = op_gqa_attention(H, G, d_h, d, b, s, Phase.TRAIN_FWD, kv_len=4 * s)   # keys = 4s (cp=4)
+    d_qo = H * d_h
+    # only the attention-matrix term 4*d_qo*L*batch_tokens changes with L
+    extra = 4 * d_qo * (4 * s - s) * (b * s)
+    assert full.flops - local.flops == pytest.approx(extra)
+    # saved softmax-score activation also grows (queries × keys)
+    assert full.output_bytes > local.output_bytes
+
+
 def test_op_gqa_train_fwd_saves_qkv_and_scores():
     """TRAIN_FWD attention retains QKV projections + softmax scores (a·s² term)."""
     H, G, d_h, d, b, s = 32, 8, 128, 4096, 2, 512
@@ -551,6 +566,19 @@ def test_op_ring_cp():
 def test_op_ring_cp_single_rank():
     cost = op_ring_cp(4096, 1, 1024, dtype_bytes=2)
     assert cost.comm_bytes == 0
+
+
+def test_op_ring_cp_backward_doubles_forward():
+    """Ring-attention backward re-circulates K,V AND circulates dK,dV, so its
+    CP comm is 2× the forward (regression: backward was undercounted 1×)."""
+    seq_len, cp_size, kv_dim = 4096, 4, 1024
+    fwd = op_ring_cp(seq_len, cp_size, kv_dim, dtype_bytes=2, phase=Phase.TRAIN_FWD)
+    bwd = op_ring_cp(seq_len, cp_size, kv_dim, dtype_bytes=2, phase=Phase.TRAIN_BWD)
+    # forward equals the default (no-phase) volume
+    assert fwd.comm_bytes == pytest.approx(op_ring_cp(seq_len, cp_size, kv_dim).comm_bytes)
+    assert bwd.comm_bytes == pytest.approx(2 * fwd.comm_bytes)
+    # prefill/inference are forward-shaped (no doubling)
+    assert op_ring_cp(seq_len, cp_size, kv_dim, phase=Phase.PREFILL).comm_bytes == pytest.approx(fwd.comm_bytes)
 
 
 def test_op_ring_cp_comm_time(hw: HardwareConfig):

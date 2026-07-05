@@ -345,9 +345,95 @@ def test_cp_1_no_comm(single_layer, model_cfg, hw):
     assert "cp_comm" not in streams
 
 
+def test_cp_ring_overlaps_attention_compute(single_layer, model_cfg, hw):
+    """CP KV ring exchange must run concurrently with attention compute and
+    reconverge at max(compute, comm) — not serialize before attention.
+
+    Wiring: the ring and the attention share the same predecessor, and a
+    zero-cost cp_attn_join depends on BOTH so downstream waits for the later.
+    """
+    parallel_cp = ParallelismConfig(tp=1, pp=1, dp=1, ep=1, cp=4)
+    result = build_layer_ops(
+        layer_cfg=single_layer, model_cfg=model_cfg, parallel_cfg=parallel_cp,
+        hw=hw, batch=2, seq_len=4096, phase=Phase.TRAIN_FWD,
+    )
+    cp_idx = next(i for i, o in enumerate(result) if o.name == "cp_ring_kv")
+    attn_idx = next(i for i, o in enumerate(result) if o.name.startswith("attention"))
+    join_idx = next(i for i, o in enumerate(result) if o.name == "cp_attn_join")
+
+    # attention does NOT wait for the ring; both hang off the same predecessor
+    assert cp_idx not in result[attn_idx].depends_on
+    assert result[attn_idx].depends_on == result[cp_idx].depends_on
+    # the join reconverges both branches at zero cost
+    assert result[join_idx].duration == 0.0
+    assert attn_idx in result[join_idx].depends_on
+    assert cp_idx in result[join_idx].depends_on
+
+
 # ---------------------------------------------------------------------------
 # Test 16: CP > 1 reduces attention compute time (seq_len / cp)
 # ---------------------------------------------------------------------------
+
+
+def test_cp_attention_attends_full_context(model_cfg, hw):
+    """Under CP each rank's local queries attend to the FULL context, so
+    per-rank attention compute scales ~1/cp (both projection and the score
+    matrix are linear in cp), NOT ~1/cp² (regression: was local-keys only)."""
+    layer = model_cfg.get_layers()[0]
+
+    def attn_dur(cp):
+        p = ParallelismConfig(tp=1, pp=1, dp=1, cp=cp)
+        ops_l = build_layer_ops(
+            layer_cfg=layer, model_cfg=model_cfg, parallel_cfg=p,
+            hw=hw, batch=1, seq_len=8192, phase=Phase.TRAIN_FWD,
+        )
+        return next(o for o in ops_l if o.name.startswith("attention")).duration
+
+    base = attn_dur(1)
+    assert attn_dur(4) == pytest.approx(base / 4, rel=0.02)
+    assert attn_dur(8) == pytest.approx(base / 8, rel=0.02)
+
+
+def test_cp_intra_node_accounts_for_tp():
+    """A CP group is intra-node only if tp*cp fits in a node (TP-innermost
+    layout strides CP by tp). Checking cp alone under-charges the KV ring."""
+    from llm_perf.builder import _cp_is_intra_node
+
+    class HW:
+        devices_per_node = 8
+
+    hw = HW()
+    assert _cp_is_intra_node(tp=1, cp=8, hw=hw) is True   # 8 <= 8
+    assert _cp_is_intra_node(tp=2, cp=4, hw=hw) is True   # 8 <= 8
+    assert _cp_is_intra_node(tp=4, cp=4, hw=hw) is False  # 16 > 8 -> inter-node
+    assert _cp_is_intra_node(tp=2, cp=8, hw=hw) is False  # 16 > 8
+
+
+def test_cp_ring_uses_internode_bw_when_group_spans_nodes(model_cfg, hw):
+    """Same CP volume, but tp*cp>devices_per_node must cost more (inter-node
+    bandwidth) than tp*cp<=devices_per_node (intra-node). MLA keeps the ring
+    volume independent of tp so only the bandwidth tier differs."""
+    from llm_perf.config import ModelConfig, LayerConfig
+    mla = ModelConfig(
+        name="mla", hidden_size=4096, vocab_size=32000, num_layers=1,
+        default_layer=LayerConfig(attention="MLA", num_heads=32, num_kv_heads=32,
+                                  head_dim=128, kv_compression_dim=512,
+                                  query_compression_dim=1536, rope_dim=64,
+                                  ffn="SwiGLU", intermediate_size=11008),
+    )
+    layer = mla.get_layers()[0]
+
+    def cp_dur(tp):
+        p = ParallelismConfig(tp=tp, pp=1, dp=1, cp=4)
+        ops_l = build_layer_ops(layer_cfg=layer, model_cfg=mla, parallel_cfg=p,
+                                hw=hw, batch=1, seq_len=4096, phase=Phase.TRAIN_FWD)
+        return next(o for o in ops_l if o.name == "cp_ring_kv").comm_bytes, \
+               next(o for o in ops_l if o.name == "cp_ring_kv").duration
+
+    v2, t2 = cp_dur(2)   # tp*cp = 8  -> intra-node
+    v4, t4 = cp_dur(4)   # tp*cp = 16 -> inter-node
+    assert v2 == pytest.approx(v4)   # MLA ring volume tp-independent
+    assert t4 > t2                    # inter-node is slower for the same volume
 
 
 def test_cp_reduces_attention_seq_len(model_cfg, hw):

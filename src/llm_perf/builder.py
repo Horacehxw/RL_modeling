@@ -357,36 +357,50 @@ def build_layer_ops(
     else:
         raise ValueError(f"Unknown attention type: {attn_type}")
 
-    # Attention depends on the pre-attention op (NOT the CP ring), so its
-    # compute overlaps the KV ring exchange — ring attention interleaves the
-    # per-block compute with receiving the next KV block. The cp_attn_join
-    # below reconverges the two branches at max(compute, comm).
-    attn_dep_idx = pre_attn_idx  # SP AG / norm1 (CP ring runs concurrently)
     attn_is_large_gemm = attn_type != "DSA"  # DSA uses small_gemm for mixed cube+vec ops
-    attn_op = SimOp(
-        name=f"attention_{attn_type.lower()}",
-        stream="compute",
-        duration=ops.roofline_time(attn_cost, hw, is_large_gemm=attn_is_large_gemm),
-        depends_on=[attn_dep_idx],
-        weight_bytes=attn_cost.weight_bytes,
-        output_bytes=attn_cost.output_bytes,
-    )
-    result.append(attn_op)
+    attn_duration = ops.roofline_time(attn_cost, hw, is_large_gemm=attn_is_large_gemm)
 
-    # ---- CP overlap join -----------------------------------------------------
-    # Reconverge the attention-compute and CP-ring-comm branches: downstream
-    # ops wait for max(attention, cp_ring), modelling comm/compute overlap
-    # instead of serial comm + compute. Zero-cost barrier on the compute stream.
-    if cp_ring_idx is not None:
-        cp_join = SimOp(
-            name="cp_attn_join",
+    if cp_ring_idx is None:
+        # No CP: a single attention op depending on the pre-attention op.
+        attn_op = SimOp(
+            name=f"attention_{attn_type.lower()}",
             stream="compute",
-            duration=0.0,
-            depends_on=[_idx(len(result) - 1), cp_ring_idx],
+            duration=attn_duration,
+            depends_on=[pre_attn_idx],
+            weight_bytes=attn_cost.weight_bytes,
+            output_bytes=attn_cost.output_bytes,
+        )
+        result.append(attn_op)
+    else:
+        # Ring attention (context parallelism): local queries attend to cp KV
+        # blocks. The bulk (this rank's own block + the earlier ring blocks)
+        # computes concurrently with the ring exchange, but the FINAL block's
+        # attention is strongly coupled to comm — it cannot run until the last
+        # KV block has arrived over the ring. Splitting the attention into a
+        # bulk op and a one-block tail that also depends on cp_ring makes the
+        # simulator yield  max(T_compute, T_comm + C_block):  comm is hidden
+        # when compute-bound, but the rank stalls waiting for KV when
+        # comm-bound. (C_block ≈ one of the cp blocks = T_compute / cp.)
+        c_block = attn_duration / cp
+        attn_bulk = SimOp(
+            name=f"attention_{attn_type.lower()}",
+            stream="compute",
+            duration=attn_duration - c_block,
+            depends_on=[pre_attn_idx],
+            weight_bytes=attn_cost.weight_bytes,
+            output_bytes=attn_cost.output_bytes,
+        )
+        result.append(attn_bulk)
+        bulk_idx = _idx(len(result) - 1)
+        attn_tail = SimOp(
+            name=f"attention_{attn_type.lower()}_cp_tail",
+            stream="compute",
+            duration=c_block,
+            depends_on=[bulk_idx, cp_ring_idx],  # waits for last KV block
             weight_bytes=0,
             output_bytes=0,
         )
-        result.append(cp_join)
+        result.append(attn_tail)
 
     # ---- 1b. Lightning Index AllReduce (DSA C4A only, when TP > 1) ----------
     if attn_type == "DSA" and layer_cfg.compress_ratio == 4 and tp > 1:

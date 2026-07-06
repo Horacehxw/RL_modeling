@@ -345,29 +345,30 @@ def test_cp_1_no_comm(single_layer, model_cfg, hw):
     assert "cp_comm" not in streams
 
 
-def test_cp_ring_overlaps_attention_compute(single_layer, model_cfg, hw):
-    """CP KV ring exchange must run concurrently with attention compute and
-    reconverge at max(compute, comm) — not serialize before attention.
-
-    Wiring: the ring and the attention share the same predecessor, and a
-    zero-cost cp_attn_join depends on BOTH so downstream waits for the later.
-    """
+def test_cp_ring_overlaps_attention_with_wait_tail(single_layer, model_cfg, hw):
+    """Ring attention: the bulk of the attention overlaps the KV ring exchange,
+    but the FINAL block is strongly coupled to comm — it waits for the last KV
+    block. Wiring: bulk shares the ring's predecessor (overlap); a one-block
+    tail depends on BOTH the bulk and cp_ring (the wait), giving segment time
+    max(T_compute, T_comm + C_block)."""
     parallel_cp = ParallelismConfig(tp=1, pp=1, dp=1, ep=1, cp=4)
     result = build_layer_ops(
         layer_cfg=single_layer, model_cfg=model_cfg, parallel_cfg=parallel_cp,
         hw=hw, batch=2, seq_len=4096, phase=Phase.TRAIN_FWD,
     )
     cp_idx = next(i for i, o in enumerate(result) if o.name == "cp_ring_kv")
-    attn_idx = next(i for i, o in enumerate(result) if o.name.startswith("attention"))
-    join_idx = next(i for i, o in enumerate(result) if o.name == "cp_attn_join")
+    bulk_idx = next(i for i, o in enumerate(result) if o.name == "attention_gqa")
+    tail_idx = next(i for i, o in enumerate(result) if o.name == "attention_gqa_cp_tail")
 
-    # attention does NOT wait for the ring; both hang off the same predecessor
-    assert cp_idx not in result[attn_idx].depends_on
-    assert result[attn_idx].depends_on == result[cp_idx].depends_on
-    # the join reconverges both branches at zero cost
-    assert result[join_idx].duration == 0.0
-    assert attn_idx in result[join_idx].depends_on
-    assert cp_idx in result[join_idx].depends_on
+    # bulk overlaps the ring: shares its predecessor, does NOT wait on it
+    assert cp_idx not in result[bulk_idx].depends_on
+    assert result[bulk_idx].depends_on == result[cp_idx].depends_on
+    # final block waits for both the bulk compute AND the last KV block
+    assert bulk_idx in result[tail_idx].depends_on
+    assert cp_idx in result[tail_idx].depends_on
+    # tail is one block of compute (bulk + tail = full attention compute)
+    assert result[tail_idx].duration > 0
+    assert result[bulk_idx].duration > result[tail_idx].duration  # cp=4 → 3/4 vs 1/4
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +388,8 @@ def test_cp_attention_attends_full_context(model_cfg, hw):
             layer_cfg=layer, model_cfg=model_cfg, parallel_cfg=p,
             hw=hw, batch=1, seq_len=8192, phase=Phase.TRAIN_FWD,
         )
-        return next(o for o in ops_l if o.name.startswith("attention")).duration
+        # under CP the attention is split into bulk + one-block tail; sum both
+        return sum(o.duration for o in ops_l if o.name.startswith("attention"))
 
     base = attn_dur(1)
     assert attn_dur(4) == pytest.approx(base / 4, rel=0.02)

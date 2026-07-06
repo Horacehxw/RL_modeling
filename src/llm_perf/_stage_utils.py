@@ -6,6 +6,7 @@ helper. These are used by inference.py, training.py, and pipeline.py.
 """
 
 from llm_perf.builder import _split_stages
+from llm_perf.ops import comm_time, op_p2p
 from llm_perf.simulator import simulate
 
 
@@ -56,10 +57,17 @@ def _compute_pp_p2p_time(model_cfg, hw, parallel_cfg, batch_size, seq_len):
     # Activation tensor between stages (TP-sharded, each rank sends its shard)
     activation_bytes = batch_size * local_seq_len * model_cfg.hidden_size * model_cfg.dtype_bytes
     activation_bytes_per_tp = activation_bytes // tp
-    bw_bytes = hw.inter_node_bw_gb_s * 1e9 * hw.calibration.comm_efficiency
-    lat = hw.inter_node_latency_us * 1e-6
     num_p2p = (pp - 1) * 2
-    t_p2p = activation_bytes_per_tp / bw_bytes + lat
+    # Route through ops.py so P2P cost uses the same bandwidth/latency
+    # accounting as every other collective. group_size=2 (sender+receiver);
+    # inter-node fabric because PP stages typically span nodes.
+    t_p2p = comm_time(
+        op_p2p(activation_bytes_per_tp),
+        hw,
+        group_size=2,
+        is_intra_node=False,
+        algorithm="p2p",
+    )
     return num_p2p * t_p2p
 
 
@@ -86,10 +94,15 @@ def _compute_pp_p2p_time_fwd(model_cfg, hw, parallel_cfg, batch_size, seq_len):
     local_seq_len = seq_len // cp if cp > 1 else seq_len
     activation_bytes = batch_size * local_seq_len * model_cfg.hidden_size * model_cfg.dtype_bytes
     activation_bytes_per_tp = activation_bytes // tp
-    bw_bytes = hw.inter_node_bw_gb_s * 1e9 * hw.calibration.comm_efficiency
-    lat = hw.inter_node_latency_us * 1e-6
     num_p2p = pp - 1  # forward only
-    t_p2p = activation_bytes_per_tp / bw_bytes + lat
+    # Route through ops.py (see _compute_pp_p2p_time for rationale).
+    t_p2p = comm_time(
+        op_p2p(activation_bytes_per_tp),
+        hw,
+        group_size=2,
+        is_intra_node=False,
+        algorithm="p2p",
+    )
     return num_p2p * t_p2p
 
 

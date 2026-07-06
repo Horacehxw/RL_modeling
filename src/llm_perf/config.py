@@ -4,7 +4,7 @@ from enum import Enum
 from typing import List, Optional
 
 import yaml
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 class Phase(str, Enum):
@@ -186,9 +186,13 @@ class WorkloadConfig(BaseModel):
         mtp_acceptance_len: Expected accepted tokens per MTP step (optional).
     """
 
+    # Reject unknown fields so typos / deprecated keys (e.g. total_prompts)
+    # fail loudly instead of being silently dropped.
+    model_config = ConfigDict(extra="forbid")
+
     group_size: int = 16
     avg_prompt_len: int = 2048
-    max_promt_len: int = 4096
+    max_prompt_len: int = 4096
     avg_response_len: int = 2048
     max_response_len: int = 4096
     std_response_len: Optional[int] = None
@@ -199,6 +203,7 @@ class WorkloadConfig(BaseModel):
     reward_model: bool = False
     reference_model: bool = True
     ref_offload_cpu: bool = False
+    colocated: bool = True  # gen/train share the device pool (serial) vs separate pools (overlap)
     use_speculative_decoding: bool = False
     mtp_acceptance_len: Optional[int] = None
 

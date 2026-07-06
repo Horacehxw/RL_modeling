@@ -211,13 +211,19 @@ def test_load_all_model_configs(name):
 
 
 def test_rlconfig_speculative_decoding_defaults():
-    cfg = WorkloadConfig(total_prompts=1000)
+    cfg = WorkloadConfig()
     assert cfg.use_speculative_decoding is False
     assert cfg.mtp_acceptance_len is None
 
 
+def test_workloadconfig_rejects_unknown_field():
+    """Unknown/deprecated fields (e.g. total_prompts) must raise, not be dropped."""
+    with pytest.raises(Exception):
+        WorkloadConfig(total_prompts=1000)
+
+
 def test_rlconfig_speculative_decoding_set():
-    cfg = WorkloadConfig(total_prompts=1000, use_speculative_decoding=True, mtp_acceptance_len=3)
+    cfg = WorkloadConfig(use_speculative_decoding=True, mtp_acceptance_len=3)
     assert cfg.use_speculative_decoding is True
     assert cfg.mtp_acceptance_len == 3
 

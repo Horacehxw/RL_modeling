@@ -11,8 +11,9 @@ from llm_perf._stage_utils import (
     _cpu_offload_transfer_time,
     _pp_bubble_time,
     _num_micro_batches,
+    _recompute_penalty,
 )
-from llm_perf.inference import generation_time               # re-export
+from llm_perf.inference import generation_time  # noqa: F401  (re-export for callers)
 from llm_perf.training import pretraining_time               # re-export
 from llm_perf.report import TrainBreakdown
 
@@ -66,8 +67,10 @@ def rl_training_time(model_cfg, hw, parallel_cfg, rl_cfg):
     t_reward_fwd *= num_micro_batches
     t_old_fwd *= num_micro_batches
 
-    # Extra PP P2P from reward and old_logprob forwards
-    t_pp_p2p_extra = t_pp_p2p_reward + t_pp_p2p_old
+    # PP inter-stage P2P: the reward/old-logprob forwards' bubble P2P plus the
+    # policy update's fwd+bwd P2P (computed inside pretraining_time). Previously
+    # t_pp_p2p_extra was computed and then discarded (never added to the step).
+    t_pp_p2p = t_pp_p2p_reward + t_pp_p2p_old + pretrain_bd.pp_p2p
 
     # Recalculate compute total including RL-specific forwards
     t_compute = (
@@ -77,18 +80,14 @@ def rl_training_time(model_cfg, hw, parallel_cfg, rl_cfg):
         + pretrain_bd.optim_offload
     )
 
-    # Recomputation overhead (same penalty ratios as pretraining)
-    recompute_penalty = 1.0
-    if parallel_cfg.full_recomputation:
-        recompute_penalty *= 1.33
-    elif parallel_cfg.recompute_attention:
-        recompute_penalty *= 1.05
-    if parallel_cfg.activation_offload:
-        recompute_penalty *= 1.10
-    t_recompute = t_compute * (recompute_penalty - 1.0)
+    # Recomputation overhead applies ONLY to the policy update's fwd+bwd. The
+    # reward and old-logprob passes are pure forwards (no stored-activation
+    # recompute), and the optimizer offload is data movement — neither incurs
+    # recompute overhead.
+    t_recompute = pretrain_bd.policy_update * (_recompute_penalty(parallel_cfg) - 1.0)
 
     # PP bubble
-    t_non_bubble = t_compute + t_recompute
+    t_non_bubble = t_compute + t_recompute + t_pp_p2p
     M_train = (rl_cfg.train_batch_size
                 / rl_cfg.gradient_accumulation_steps
                 / rl_cfg.train_micro_batch_size
@@ -101,6 +100,7 @@ def rl_training_time(model_cfg, hw, parallel_cfg, rl_cfg):
         reward_fwd=t_reward_fwd,
         old_logprob_fwd=t_old_fwd,
         policy_update=pretrain_bd.policy_update,
+        pp_p2p=t_pp_p2p,
         pp_bubble=t_bubble,
         recompute=t_recompute,
         optim_offload=pretrain_bd.optim_offload,
@@ -156,20 +156,32 @@ def step_time(
     t_train: float,
     t_ref: float,
     t_reshard: float = 0,
+    colocated: bool = True,
 ) -> float:
     """Wall-clock time for one RL step.
 
-    Phases run serially on the shared device pool
-    (generation → reference → training), with resharding between phases
-    whenever the parallelism layout changes.
+    Colocated (default): generation, reference and training time-share the same
+    device pool, so they run serially:
+        t_gen + t_ref + t_train + t_reshard
+
+    Disaggregated (colocated=False): generation runs on a separate pool and
+    streams rollouts to the trainer through a queue (producer → queue →
+    consumer, spec §6.1), so generation and training overlap and the step is
+    bounded by the slower of the two, plus the reference pass and the per-step
+    weight sync / pipeline-fill (t_reshard):
+        max(t_gen, t_train) + t_ref + t_reshard
 
     Args:
         t_gen: Generation phase time.
         t_train: Training phase time.
         t_ref: Reference phase time.
-        t_reshard: Total resharding time between phases.
+        t_reshard: Total resharding / actor-weight-sync time.
+        colocated: Whether gen/train share the device pool (serial) or run on
+            separate pools (producer-consumer overlap).
     """
-    return t_gen + t_ref + t_train + t_reshard
+    if colocated:
+        return t_gen + t_ref + t_train + t_reshard
+    return max(t_gen, t_train) + t_ref + t_reshard
 
 
 def _reshard_time(

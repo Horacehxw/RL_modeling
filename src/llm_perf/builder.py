@@ -1145,6 +1145,31 @@ def build_training_step(
         all_ops.append(dp_sync)
         prev_dep = len(all_ops) - 1
 
+        # ZeRO-3 also shards the PARAMETERS across DP, so they must be
+        # all-gathered before the forward pass and again before the backward
+        # pass. Total DP comm ≈ 3Ψ (reduce-scatter Ψ + 2× all-gather Ψ), which
+        # correctly exceeds ZeRO-0/1/2 all-reduce (2Ψ). Without these the
+        # ZeRO-3 grad-only cost (Ψ) wrongly appears cheaper than ZeRO-0.
+        if parallel_cfg.zero_stage >= 3:
+            param_bytes = param_count * dtype_bytes
+            for tag in ("fwd", "bwd"):
+                ag_cost = ops.op_allgather(param_bytes, group_size=dp)
+                ag_dur = ops.comm_time(
+                    ag_cost, hw, group_size=dp,
+                    is_intra_node=_is_intra_node(dp, hw), algorithm="ring_half",
+                )
+                ag = SimOp(
+                    name=f"zero3_param_allgather_{tag}",
+                    stream="dp_comm",
+                    duration=ag_dur,
+                    depends_on=[prev_dep] if prev_dep is not None else [],
+                    weight_bytes=0,
+                    output_bytes=0,
+                    comm_bytes=ag_cost.comm_bytes,
+                )
+                all_ops.append(ag)
+                prev_dep = len(all_ops) - 1
+
     # ------ Optimizer step (placeholder) ---------------------------------------
     optim_duration = param_count * 1e-10  # rough placeholder
     optim_op = SimOp(

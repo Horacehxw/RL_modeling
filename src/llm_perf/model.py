@@ -78,7 +78,10 @@ class LLMPerformanceModel:
         )
         t_reshard = t_reshard_actor_sync
 
-        t_step = step_time(t_gen, t_train, t_ref, t_reshard=t_reshard)
+        t_step = step_time(
+            t_gen, t_train, t_ref, t_reshard=t_reshard,
+            colocated=rl_cfg.colocated,
+        )
 
         # Compute TPS targets (single-rank perspective)
         # Each rank processes local_seq_len = seq_len / cp tokens due to CP.
@@ -276,7 +279,10 @@ class LLMPerformanceModel:
         stage_layers = _split_stages(all_layers, gen_parallel.pp)[0]
         kv_total = 0
         gen_batch_per_device = max(1, -(-rl_cfg.gen_batch_size // gen_parallel.dp))  # ceil division
-        max_kv_seq = rl_cfg.avg_prompt_len + rl_cfg.max_response_len
+        # Peak KV cache is sized by the LONGEST resident sequence, not the
+        # average — use max_prompt_len (+ max_response_len), else peak is
+        # under-estimated (~2x) when max_prompt_len >> avg_prompt_len.
+        max_kv_seq = rl_cfg.max_prompt_len + rl_cfg.max_response_len
         for layer in stage_layers:
             if layer.attention == "MLA":
                 kv_per_token = (

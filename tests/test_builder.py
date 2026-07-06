@@ -53,7 +53,6 @@ def parallel_cfg_dp2() -> ParallelismConfig:
 @pytest.fixture
 def rl_cfg() -> WorkloadConfig:
     return WorkloadConfig(
-        total_prompts=100,
         group_size=8,
         avg_prompt_len=512,
         avg_response_len=512,
@@ -553,7 +552,7 @@ def test_build_training_step_rejects_bad_tp():
     """TP that doesn't divide num_heads should raise ValueError."""
     mc = load_model_config(str(CONFIGS_DIR / "models" / "llama3_1_8b.yaml"))
     hw = load_hardware_config(str(CONFIGS_DIR / "hardware" / "ascend_910c.yaml"))
-    rl = WorkloadConfig(total_prompts=100, group_size=4, train_micro_batch_size=2, gen_batch_size=8)
+    rl = WorkloadConfig(group_size=4, train_micro_batch_size=2, gen_batch_size=8)
     parallel = ParallelismConfig(tp=6, pp=1, dp=1)
     with pytest.raises(ValueError, match="num_heads.*divisible.*tp"):
         build_training_step(mc, hw, parallel, rl)
@@ -562,7 +561,7 @@ def test_build_training_step_rejects_bad_tp():
 def test_build_generation_step_rejects_bad_tp():
     mc = load_model_config(str(CONFIGS_DIR / "models" / "llama3_1_8b.yaml"))
     hw = load_hardware_config(str(CONFIGS_DIR / "hardware" / "ascend_910c.yaml"))
-    rl = WorkloadConfig(total_prompts=100, group_size=4, gen_batch_size=8)
+    rl = WorkloadConfig(group_size=4, gen_batch_size=8)
     parallel = ParallelismConfig(tp=6, pp=1, dp=1)
     with pytest.raises(ValueError, match="num_heads.*divisible.*tp"):
         build_generation_step(mc, hw, parallel, rl)
@@ -571,7 +570,7 @@ def test_build_generation_step_rejects_bad_tp():
 def test_build_training_step_rejects_pp_gt_layers():
     mc = load_model_config(str(CONFIGS_DIR / "models" / "llama3_1_8b.yaml"))
     hw = load_hardware_config(str(CONFIGS_DIR / "hardware" / "ascend_910c.yaml"))
-    rl = WorkloadConfig(total_prompts=100, group_size=4, train_micro_batch_size=2, gen_batch_size=8)
+    rl = WorkloadConfig(group_size=4, train_micro_batch_size=2, gen_batch_size=8)
     parallel = ParallelismConfig(tp=1, pp=64, dp=1)
     with pytest.raises(ValueError, match="pp.*layers"):
         build_training_step(mc, hw, parallel, rl)

@@ -58,7 +58,6 @@ def test_hw_cfg():
 def small_rl_cfg():
     """Small RL config for quick iteration."""
     return WorkloadConfig(
-        total_prompts=64,
         group_size=4,
         avg_prompt_len=256,
         avg_response_len=512,
@@ -321,17 +320,27 @@ class TestSensitivitySweep:
             assert r.devices == 8
 
     def test_sweep_integer_param(self, perf_model, test_hw_cfg, small_rl_cfg):
-        """Should work for total_prompts sweep."""
+        """Should work for an integer field sweep (e.g. gen_batch_size)."""
         gen_par = ParallelismConfig(tp=1, pp=1, dp=8)
         train_par = ParallelismConfig(tp=1, pp=1, dp=8)
         results = sensitivity_sweep(
             perf_model,
             test_hw_cfg,
             small_rl_cfg,
-            "total_prompts",
+            "gen_batch_size",
             [32, 64, 128],
             8,
             gen_par,
             train_par,
         )
         assert len(results) == 3
+
+    def test_sweep_rejects_unknown_param(self, perf_model, test_hw_cfg, small_rl_cfg):
+        """An unknown sweep field must raise (model_copy would silently attach it)."""
+        gen_par = ParallelismConfig(tp=1, pp=1, dp=8)
+        train_par = ParallelismConfig(tp=1, pp=1, dp=8)
+        with pytest.raises(ValueError, match="Unknown WorkloadConfig field"):
+            sensitivity_sweep(
+                perf_model, test_hw_cfg, small_rl_cfg, "total_prompts",
+                [1, 2], 8, gen_par, train_par,
+            )

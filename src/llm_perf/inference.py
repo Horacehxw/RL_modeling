@@ -21,9 +21,11 @@ def effective_response_len(
 ) -> float:
     """Gumbel approximation for expected max of batch_size samples.
     E[max of B samples] ≈ avg + std * sqrt(2 * ln(B))
-    Falls back to max_len if std not provided."""
+    Falls back to max_len if std not provided. The estimate is capped at
+    max_len (when provided) since a response can never exceed max_response_len."""
     if std is not None and std > 0 and batch_size > 1:
-        return avg + std * math.sqrt(2 * math.log(batch_size))
+        eff = avg + std * math.sqrt(2 * math.log(batch_size))
+        return min(eff, max_len) if max_len is not None else eff
     if max_len is not None:
         return max_len
     return avg

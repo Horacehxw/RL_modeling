@@ -38,7 +38,6 @@ def parallel_cfg() -> ParallelismConfig:
 @pytest.fixture
 def rl_cfg() -> WorkloadConfig:
     return WorkloadConfig(
-        total_prompts=64,
         group_size=4,
         avg_prompt_len=256,
         avg_response_len=512,
@@ -98,7 +97,6 @@ def test_feasibility_check(perf_model, rl_cfg, parallel_cfg):
 
 def test_what_if_group_size(perf_model, parallel_cfg):
     rl_small = WorkloadConfig(
-        total_prompts=64,
         group_size=8,
         avg_prompt_len=256,
         avg_response_len=512,
@@ -107,7 +105,6 @@ def test_what_if_group_size(perf_model, parallel_cfg):
         gen_batch_size=16,
     )
     rl_large = WorkloadConfig(
-        total_prompts=64,
         group_size=16,
         avg_prompt_len=256,
         avg_response_len=512,
@@ -264,7 +261,7 @@ def test_weight_bytes_no_double_count():
 
     mc = load_model_config(str(CONFIGS_DIR / "models" / "llama3_1_8b.yaml"))
     hw = load_hardware_config(str(CONFIGS_DIR / "hardware" / "ascend_910c.yaml"))
-    rl = WorkloadConfig(total_prompts=100, group_size=4, train_micro_batch_size=2, gen_batch_size=8)
+    rl = WorkloadConfig(group_size=4, train_micro_batch_size=2, gen_batch_size=8)
     parallel = ParallelismConfig(tp=1, pp=1, dp=1, ep=1)
 
     ops_list = build_training_step(mc, hw, parallel, rl)

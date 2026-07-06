@@ -6,8 +6,7 @@ from dataclasses import asdict, dataclass, field
 class TrainBreakdown:
     """Train-phase time breakdown for one training step (one parameter update).
 
-    All times are in seconds. In online mode, generation is part of each step;
-    in offline mode, generation is a separate phase and gen_step is 0.
+    All times are in seconds.
     """
 
     reward_fwd: float = 0.0    # Reward model forward
@@ -18,11 +17,6 @@ class TrainBreakdown:
     recompute: float = 0.0     # Recomputation / activation offload overhead
     optim_offload: float = 0.0 # Optimizer CPU offload transfer
     total: float = 0.0         # Sum of all sub-steps
-
-    @property
-    def training_only(self) -> float:
-        """Step time excluding generation (pure training sub-steps)."""
-        return self.total - self.gen_step
 
 
 @dataclass

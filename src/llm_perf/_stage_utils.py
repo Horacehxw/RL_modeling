@@ -5,10 +5,7 @@ transfer time, optimizer offload time, and the slowest-stage simulation
 helper. These are used by inference.py, training.py, and pipeline.py.
 """
 
-from llm_perf.builder import (
-    build_forward_pass,
-    _split_stages,
-)
+from llm_perf.builder import _split_stages
 from llm_perf.simulator import simulate
 
 
@@ -120,10 +117,31 @@ def _pp_bubble_time(t_non_bubble, parallel_cfg, num_micro_batches):
       Bubble idle time in seconds.
      """
     if parallel_cfg.pp <= 1 or num_micro_batches <= 0:
-            return 0.0
+        return 0.0
     M = num_micro_batches
     bubble_ratio = (parallel_cfg.pp - 1) / M
     return t_non_bubble * bubble_ratio
+
+
+# Recomputation / activation-offload time multipliers (overhead ratios).
+_FULL_RECOMPUTE_PENALTY = 1.33      # recompute all activations in backward
+_ATTENTION_RECOMPUTE_PENALTY = 1.05  # recompute only the attention block
+_ACTIVATION_OFFLOAD_PENALTY = 1.10   # stream activations to CPU
+
+
+def _recompute_penalty(parallel_cfg) -> float:
+    """Multiplicative overhead on the fwd+bwd compute from recomputation and
+    activation offload. Full recomputation and attention-only recomputation are
+    mutually exclusive; activation offload stacks on top.
+    """
+    penalty = 1.0
+    if parallel_cfg.full_recomputation:
+        penalty *= _FULL_RECOMPUTE_PENALTY
+    elif parallel_cfg.recompute_attention:
+        penalty *= _ATTENTION_RECOMPUTE_PENALTY
+    if parallel_cfg.activation_offload:
+        penalty *= _ACTIVATION_OFFLOAD_PENALTY
+    return penalty
 
 
 def _num_micro_batches(rl_cfg, parallel_cfg):

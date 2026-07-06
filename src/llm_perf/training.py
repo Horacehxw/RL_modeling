@@ -15,6 +15,7 @@ from llm_perf._stage_utils import (
     _pp_bubble_time,
     _optimizer_offload_time,
     _num_micro_batches,
+    _recompute_penalty,
 )
 
 
@@ -50,27 +51,30 @@ def pretraining_time(model_cfg, hw, parallel_cfg, rl_cfg):
         t_optim_offload_policy = _optimizer_offload_time(model_cfg, hw, train_sim.weight_bytes)
 
     # --- Per-step total ---
-    # One simulation = one micro-batch; scale by the number of micro-batches
-    # per DP rank = train_batch_size / (dp * train_micro_batch_size).
+    # One simulation = one micro-batch; scale the fwd+bwd compute by the number
+    # of micro-batches per DP rank = train_batch_size / (dp * train_micro_batch_size).
     num_micro_batches = _num_micro_batches(rl_cfg, parallel_cfg)
     t_policy_update *= num_micro_batches
-    t_optim_offload_policy *= num_micro_batches
+    # Optimizer offload (grad GPU→CPU + master weight CPU→GPU) happens ONCE per
+    # optimizer step and scales with model size, NOT the micro-batch count — so
+    # it is not multiplied by num_micro_batches.
 
     # Compute total (before bubble and recompute overheads)
     t_compute = t_policy_update + t_optim_offload_policy
 
-    # Recomputation overhead
-    recompute_penalty = 1.0
-    if parallel_cfg.full_recomputation:
-        recompute_penalty *= 1.33
-    elif parallel_cfg.recompute_attention:
-        recompute_penalty *= 1.05
-    if parallel_cfg.activation_offload:
-        recompute_penalty *= 1.10
-    t_recompute = t_compute * (recompute_penalty - 1.0)
+    # Recomputation overhead applies only to the fwd+bwd training compute
+    # (policy_update); the optimizer offload is pure data movement.
+    t_recompute = t_policy_update * (_recompute_penalty(parallel_cfg) - 1.0)
+
+    # PP inter-stage P2P: bubble activation (fwd) + gradient (bwd) transfers.
+    t_pp_p2p = _compute_pp_p2p_time(
+        model_cfg, hw, parallel_cfg,
+        rl_cfg.train_micro_batch_size,
+        rl_cfg.avg_prompt_len + rl_cfg.avg_response_len,
+    )
 
     # PP bubble overhead
-    t_non_bubble = t_compute + t_recompute
+    t_non_bubble = t_compute + t_recompute + t_pp_p2p
     M_train = (rl_cfg.train_batch_size
                 / rl_cfg.gradient_accumulation_steps
                 / rl_cfg.train_micro_batch_size
@@ -83,6 +87,7 @@ def pretraining_time(model_cfg, hw, parallel_cfg, rl_cfg):
         reward_fwd=0.0,
         old_logprob_fwd=0.0,
         policy_update=t_policy_update,
+        pp_p2p=t_pp_p2p,
         pp_bubble=t_bubble,
         recompute=t_recompute,
         optim_offload=t_optim_offload_policy,

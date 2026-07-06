@@ -209,6 +209,11 @@ def sensitivity_sweep(
         ref_dp = max(1, total_devices // train_parallel.tp)
         ref_parallel = ParallelismConfig(tp=train_parallel.tp, pp=1, dp=ref_dp)
 
+    # model_copy(update=...) does not re-validate, so an unknown param_name
+    # would be silently attached; validate it against the schema up front.
+    if param_name not in WorkloadConfig.model_fields:
+        raise ValueError(f"Unknown WorkloadConfig field: {param_name}")
+
     results: List[SearchResult] = []
 
     for val in values:

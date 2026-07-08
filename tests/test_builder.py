@@ -6,14 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from rl_perf.builder import SimOp, build_generation_step, build_layer_ops, build_training_step
-from rl_perf.config import (
+from llm_perf.builder import SimOp, build_generation_step, build_layer_ops, build_training_step
+from llm_perf.config import (
     HardwareConfig,
     LayerConfig,
     ModelConfig,
     ParallelismConfig,
     Phase,
-    RLConfig,
+    WorkloadConfig,
     load_hardware_config,
     load_model_config,
 )
@@ -51,9 +51,8 @@ def parallel_cfg_dp2() -> ParallelismConfig:
 
 
 @pytest.fixture
-def rl_cfg() -> RLConfig:
-    return RLConfig(
-        total_prompts=100,
+def rl_cfg() -> WorkloadConfig:
+    return WorkloadConfig(
         group_size=8,
         avg_prompt_len=512,
         avg_response_len=512,
@@ -290,7 +289,11 @@ def test_sp_false_keeps_allreduce(single_layer, model_cfg, hw):
 
 
 def test_sp_comm_volume_matches_allreduce(single_layer, model_cfg, hw):
-    """SP (AG+RS) total comm duration should equal AllReduce duration."""
+    """SP (AG+RS) total comm duration should equal AllReduce duration.
+
+    AllGather and ReduceScatter are each sized by the full (gathered) sequence,
+    so AG+RS == AllReduce for the same tensor (ring: (N-1)/N + (N-1)/N = 2(N-1)/N).
+    """
     tp = 4
     parallel_no_sp = ParallelismConfig(tp=tp, pp=1, dp=1, ep=1, sp=False)
     parallel_sp = ParallelismConfig(tp=tp, pp=1, dp=1, ep=1, sp=True)
@@ -341,9 +344,97 @@ def test_cp_1_no_comm(single_layer, model_cfg, hw):
     assert "cp_comm" not in streams
 
 
+def test_cp_ring_overlaps_attention_with_wait_tail(single_layer, model_cfg, hw):
+    """Ring attention: the bulk of the attention overlaps the KV ring exchange,
+    but the FINAL block is strongly coupled to comm — it waits for the last KV
+    block. Wiring: bulk shares the ring's predecessor (overlap); a one-block
+    tail depends on BOTH the bulk and cp_ring (the wait), giving segment time
+    max(T_compute, T_comm + C_block)."""
+    parallel_cp = ParallelismConfig(tp=1, pp=1, dp=1, ep=1, cp=4)
+    result = build_layer_ops(
+        layer_cfg=single_layer, model_cfg=model_cfg, parallel_cfg=parallel_cp,
+        hw=hw, batch=2, seq_len=4096, phase=Phase.TRAIN_FWD,
+    )
+    cp_idx = next(i for i, o in enumerate(result) if o.name == "cp_ring_kv")
+    bulk_idx = next(i for i, o in enumerate(result) if o.name == "attention_gqa")
+    tail_idx = next(i for i, o in enumerate(result) if o.name == "attention_gqa_cp_tail")
+
+    # bulk overlaps the ring: shares its predecessor, does NOT wait on it
+    assert cp_idx not in result[bulk_idx].depends_on
+    assert result[bulk_idx].depends_on == result[cp_idx].depends_on
+    # final block waits for both the bulk compute AND the last KV block
+    assert bulk_idx in result[tail_idx].depends_on
+    assert cp_idx in result[tail_idx].depends_on
+    # tail is one block of compute (bulk + tail = full attention compute)
+    assert result[tail_idx].duration > 0
+    assert result[bulk_idx].duration > result[tail_idx].duration  # cp=4 → 3/4 vs 1/4
+
+
 # ---------------------------------------------------------------------------
 # Test 16: CP > 1 reduces attention compute time (seq_len / cp)
 # ---------------------------------------------------------------------------
+
+
+def test_cp_attention_attends_full_context(model_cfg, hw):
+    """Under CP each rank's local queries attend to the FULL context, so
+    per-rank attention compute scales ~1/cp (both projection and the score
+    matrix are linear in cp), NOT ~1/cp² (regression: was local-keys only)."""
+    layer = model_cfg.get_layers()[0]
+
+    def attn_dur(cp):
+        p = ParallelismConfig(tp=1, pp=1, dp=1, cp=cp)
+        ops_l = build_layer_ops(
+            layer_cfg=layer, model_cfg=model_cfg, parallel_cfg=p,
+            hw=hw, batch=1, seq_len=8192, phase=Phase.TRAIN_FWD,
+        )
+        # under CP the attention is split into bulk + one-block tail; sum both
+        return sum(o.duration for o in ops_l if o.name.startswith("attention"))
+
+    base = attn_dur(1)
+    assert attn_dur(4) == pytest.approx(base / 4, rel=0.02)
+    assert attn_dur(8) == pytest.approx(base / 8, rel=0.02)
+
+
+def test_cp_intra_node_accounts_for_tp():
+    """A CP group is intra-node only if tp*cp fits in a node (TP-innermost
+    layout strides CP by tp). Checking cp alone under-charges the KV ring."""
+    from llm_perf.builder import _cp_is_intra_node
+
+    class HW:
+        devices_per_node = 8
+
+    hw = HW()
+    assert _cp_is_intra_node(tp=1, cp=8, hw=hw) is True   # 8 <= 8
+    assert _cp_is_intra_node(tp=2, cp=4, hw=hw) is True   # 8 <= 8
+    assert _cp_is_intra_node(tp=4, cp=4, hw=hw) is False  # 16 > 8 -> inter-node
+    assert _cp_is_intra_node(tp=2, cp=8, hw=hw) is False  # 16 > 8
+
+
+def test_cp_ring_uses_internode_bw_when_group_spans_nodes(model_cfg, hw):
+    """Same CP volume, but tp*cp>devices_per_node must cost more (inter-node
+    bandwidth) than tp*cp<=devices_per_node (intra-node). MLA keeps the ring
+    volume independent of tp so only the bandwidth tier differs."""
+    from llm_perf.config import ModelConfig, LayerConfig
+    mla = ModelConfig(
+        name="mla", hidden_size=4096, vocab_size=32000, num_layers=1,
+        default_layer=LayerConfig(attention="MLA", num_heads=32, num_kv_heads=32,
+                                  head_dim=128, kv_compression_dim=512,
+                                  query_compression_dim=1536, rope_dim=64,
+                                  ffn="SwiGLU", intermediate_size=11008),
+    )
+    layer = mla.get_layers()[0]
+
+    def cp_dur(tp):
+        p = ParallelismConfig(tp=tp, pp=1, dp=1, cp=4)
+        ops_l = build_layer_ops(layer_cfg=layer, model_cfg=mla, parallel_cfg=p,
+                                hw=hw, batch=1, seq_len=4096, phase=Phase.TRAIN_FWD)
+        return next(o for o in ops_l if o.name == "cp_ring_kv").comm_bytes, \
+               next(o for o in ops_l if o.name == "cp_ring_kv").duration
+
+    v2, t2 = cp_dur(2)   # tp*cp = 8  -> intra-node
+    v4, t4 = cp_dur(4)   # tp*cp = 16 -> inter-node
+    assert v2 == pytest.approx(v4)   # MLA ring volume tp-independent
+    assert t4 > t2                    # inter-node is slower for the same volume
 
 
 def test_cp_reduces_attention_seq_len(model_cfg, hw):
@@ -401,6 +492,52 @@ def test_no_mtp_without_auxiliary(model_cfg, hw, parallel_cfg_tp1, rl_cfg):
     assert not any("mtp" in n for n in names)
 
 
+def test_training_step_builds_embedding_and_lm_head(model_cfg, hw, parallel_cfg_tp1, rl_cfg):
+    """Training build must include the token embedding and the LM head fwd+bwd (#3)."""
+    all_ops = build_training_step(model_cfg, hw, parallel_cfg_tp1, rl_cfg)
+    names = [op.name for op in all_ops]
+    assert "embedding" in names
+    assert "lm_head_fwd" in names and "lm_head_bwd" in names
+    # LM head forward stores the B·s·V logits as a saved activation
+    lm = next(op for op in all_ops if op.name == "lm_head_fwd")
+    assert lm.output_bytes > 0
+    assert lm.weight_bytes > 0
+
+
+def test_pp_embedding_first_lm_head_last_only(model_cfg, hw, rl_cfg):
+    """Embedding lives only on the first PP stage, LM head only on the last (#3)."""
+    from llm_perf.builder import _split_stages
+
+    parallel = ParallelismConfig(tp=8, pp=4, dp=1)
+    stages = _split_stages(model_cfg.get_layers(), 4)
+    mid = build_training_step(
+        model_cfg, hw, parallel, rl_cfg, stage_layers=stages[1],
+        is_first_stage=False, is_last_stage=False,
+    )
+    mid_names = [op.name for op in mid]
+    assert "embedding" not in mid_names
+    assert not any("lm_head" in n for n in mid_names)
+
+
+def test_prefill_batched_per_distinct_prompt(model_cfg, hw, parallel_cfg_tp1):
+    """GRPO prefill is paid per distinct prompt, not per response (#7).
+
+    Holding gen_batch fixed, group_size=8 → 8× fewer distinct prompts → ~8×
+    less (compute-bound) prefill work than group_size=1.
+    """
+    from llm_perf.simulator import simulate
+
+    rl_g1 = WorkloadConfig(group_size=1, gen_batch_size=64,
+                           avg_prompt_len=512, avg_response_len=512)
+    rl_g8 = WorkloadConfig(group_size=8, gen_batch_size=64,
+                           avg_prompt_len=512, avg_response_len=512)
+    pf1, _ = build_generation_step(model_cfg, hw, parallel_cfg_tp1, rl_g1)
+    pf8, _ = build_generation_step(model_cfg, hw, parallel_cfg_tp1, rl_g8)
+    t1 = simulate(pf1).wall_clock_time
+    t8 = simulate(pf8).wall_clock_time
+    assert t1 > 4 * t8
+
+
 # ---------------------------------------------------------------------------
 # Test 19: Hybrid architecture with per-layer configs
 # ---------------------------------------------------------------------------
@@ -415,7 +552,7 @@ def test_build_training_step_rejects_bad_tp():
     """TP that doesn't divide num_heads should raise ValueError."""
     mc = load_model_config(str(CONFIGS_DIR / "models" / "llama3_1_8b.yaml"))
     hw = load_hardware_config(str(CONFIGS_DIR / "hardware" / "ascend_910c.yaml"))
-    rl = RLConfig(total_prompts=100, group_size=4, train_micro_batch_size=2, gen_batch_size=8)
+    rl = WorkloadConfig(group_size=4, train_micro_batch_size=2, gen_batch_size=8)
     parallel = ParallelismConfig(tp=6, pp=1, dp=1)
     with pytest.raises(ValueError, match="num_heads.*divisible.*tp"):
         build_training_step(mc, hw, parallel, rl)
@@ -424,7 +561,7 @@ def test_build_training_step_rejects_bad_tp():
 def test_build_generation_step_rejects_bad_tp():
     mc = load_model_config(str(CONFIGS_DIR / "models" / "llama3_1_8b.yaml"))
     hw = load_hardware_config(str(CONFIGS_DIR / "hardware" / "ascend_910c.yaml"))
-    rl = RLConfig(total_prompts=100, group_size=4, gen_batch_size=8)
+    rl = WorkloadConfig(group_size=4, gen_batch_size=8)
     parallel = ParallelismConfig(tp=6, pp=1, dp=1)
     with pytest.raises(ValueError, match="num_heads.*divisible.*tp"):
         build_generation_step(mc, hw, parallel, rl)
@@ -433,20 +570,30 @@ def test_build_generation_step_rejects_bad_tp():
 def test_build_training_step_rejects_pp_gt_layers():
     mc = load_model_config(str(CONFIGS_DIR / "models" / "llama3_1_8b.yaml"))
     hw = load_hardware_config(str(CONFIGS_DIR / "hardware" / "ascend_910c.yaml"))
-    rl = RLConfig(total_prompts=100, group_size=4, train_micro_batch_size=2, gen_batch_size=8)
+    rl = WorkloadConfig(group_size=4, train_micro_batch_size=2, gen_batch_size=8)
     parallel = ParallelismConfig(tp=1, pp=64, dp=1)
     with pytest.raises(ValueError, match="pp.*layers"):
         build_training_step(mc, hw, parallel, rl)
 
 
-def test_build_training_step_rejects_pp_not_dividing_layers():
+def test_build_training_step_allows_uneven_pp():
+    """Uneven PP splits are now supported (remainder distributed across stages).
+
+    Llama 3.1 8B has 32 layers; pp=3 splits as 11/11/10 rather than raising.
+    """
+    from llm_perf.builder import _split_stages
+
     mc = load_model_config(str(CONFIGS_DIR / "models" / "llama3_1_8b.yaml"))
     hw = load_hardware_config(str(CONFIGS_DIR / "hardware" / "ascend_910c.yaml"))
-    rl = RLConfig(total_prompts=100, group_size=4, train_micro_batch_size=2, gen_batch_size=8)
-    # Llama 3.1 8B has 32 layers; pp=3 doesn't divide evenly
+    rl = WorkloadConfig(group_size=4, train_micro_batch_size=2, gen_batch_size=8)
     parallel = ParallelismConfig(tp=1, pp=3, dp=1)
-    with pytest.raises(ValueError, match="not divisible"):
-        build_training_step(mc, hw, parallel, rl)
+
+    ops = build_training_step(mc, hw, parallel, rl)
+    assert len(ops) > 0
+    # 32 layers across 3 stages → 11 + 11 + 10
+    stage_sizes = [len(s) for s in _split_stages(mc.get_layers(), 3)]
+    assert sum(stage_sizes) == mc.num_layers
+    assert max(stage_sizes) - min(stage_sizes) <= 1
 
 
 def test_hybrid_layers_different_types(hw, rl_cfg):

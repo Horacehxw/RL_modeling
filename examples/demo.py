@@ -1,43 +1,76 @@
 #!/usr/bin/env python3
-"""rl-perf Python API demo: single prediction, what-if, sensitivity sweep."""
+"""llm-perf Python API demo: Llama-3.1-8B RL training performance modeling.
+
+This demo uses the new runtime config system. For other scenarios, see:
+  - examples/demo_rl.py         (RL post-training)
+  - examples/demo_inference.py  (standalone inference)
+  - examples/demo_pretraining.py (standalone pretraining)
+"""
 
 from pathlib import Path
-from rl_perf.config import load_model_config, load_hardware_config, RLConfig, ParallelismConfig
-from rl_perf.model import RLPerformanceModel
-from rl_perf.report import format_table
+
+from llm_perf.config import load_model_config, load_hardware_config, load_runtime_config
+from llm_perf.model import LLMPerformanceModel
+from llm_perf.report import format_table
 
 ROOT = Path(__file__).resolve().parent.parent
-model = load_model_config(ROOT / "configs/models/llama3_1_8b.yaml")
-hw = load_hardware_config(ROOT / "configs/hardware/ascend_910c.yaml")
-perf = RLPerformanceModel(model, hw)
 
-rl_cfg = RLConfig(total_prompts=10_000, group_size=8, avg_prompt_len=512, avg_response_len=2048)
-gen_p = ParallelismConfig(tp=2, dp=4)
-train_p = ParallelismConfig(tp=2, dp=4)
+# Load from runtime config (combines model, hardware, parallelism, RL params)
+rt = load_runtime_config(ROOT / "configs/runtime/llama3_1_8b_8x_910c.yaml")
 
-# --- 1. Single prediction ---
-report = perf.derive_targets(total_devices=8, rl_cfg=rl_cfg,
-                             gen_parallel=gen_p, train_parallel=train_p,
-                             time_budget_hours=24)
+# Resolve model and hardware from runtime config references
+_MODEL_MAP = {
+    "Llama-3.1-8B": "llama3_1_8b",
+    "Qwen2.5-72B": "qwen2_5_72b",
+    "Mistral-7B": "mistral_7b",
+    "Qwen3-235B-A22B": "qwen3_235b_moe",
+    "DeepSeek-V3-671B": "deepseekv3_671b",
+}
+_HW_MAP = {
+    "Ascend 910B": "ascend_910b",
+    "Ascend 910C": "ascend_910c",
+    "CloudMatrix 384": "cloudmatrix_384",
+}
+model_stem = _MODEL_MAP.get(rt.model, rt.model)
+hw_stem = _HW_MAP.get(rt.hardware, rt.hardware)
+model = load_model_config(ROOT / "configs" / "models" / f"{model_stem}.yaml")
+hw = load_hardware_config(ROOT / "configs" / "hardware" / f"{hw_stem}.yaml")
+perf = LLMPerformanceModel(model, hw)
+
+print(f"Model: {model.name}")
+print(f"  hidden_size: {model.hidden_size}")
+print(f"  num_layers: {model.num_layers}")
+print(f"  actual layers: {len(model.get_layers())}")
+dense = sum(1 for l in model.get_layers() if l.ffn == "SwiGLU")
+moe = sum(1 for l in model.get_layers() if l.ffn == "MoE")
+print(f"  Dense layers: {dense}, MoE layers: {moe}")
+print(f"Hardware: {hw.name}")
+print(f"  peak_tflops_bf16: {hw.peak_tflops_bf16}")
+print(f"  hbm_capacity_gb: {hw.hbm_capacity_gb}")
+print()
+
+# Parallelism from runtime config
+train_p = rt.parallelism
+gen_p = rt.gen_parallelism or rt.parallelism
+ref_p = rt.ref_parallelism or rt.parallelism
+
+# RL config from runtime config
+rl_cfg = rt.rl
+
+print(f"Generation: TP={gen_p.tp} PP={gen_p.pp} EP={gen_p.ep} DP={gen_p.dp}")
+print(f"Training:   TP={train_p.tp} PP={train_p.pp} EP={train_p.ep} DP={train_p.dp} CP={train_p.cp}")
+print(f"Reference:  TP={ref_p.tp} PP={ref_p.pp} EP={ref_p.ep} DP={ref_p.dp}")
+print()
+
+# --- Run prediction ---
+print("=" * 60)
+print("Running performance prediction...")
+print("=" * 60)
+report = perf.derive_targets(
+    total_devices=rt.total_devices,
+    rl_cfg=rl_cfg,
+    gen_parallel=gen_p,
+    train_parallel=train_p,
+    ref_parallel=ref_p,
+)
 print(format_table(report))
-
-# --- 2. What-if: vary TP degree ---
-print("\n  TP | epoch_time(h) | gen_tps | train_tps | feasible")
-print("  ---+---------------+---------+-----------+---------")
-for tp in [1, 2, 4, 8]:
-    gp = ParallelismConfig(tp=tp, dp=max(1, 8 // tp))
-    tp_train = ParallelismConfig(tp=tp, dp=max(1, 8 // tp))
-    r = perf.derive_targets(8, rl_cfg, gp, tp_train)
-    print(f"  {tp:2d} | {r.epoch_time_hours:13.2f} | {r.gen_tps_target:7.0f} | {r.train_tps_target:9.0f} | {r.feasible}")
-
-# --- 3. Sensitivity sweep: group_size → epoch_time bar chart ---
-group_sizes = [2, 4, 8, 16, 32]
-reports = perf.sensitivity(rl_cfg, "group_size", group_sizes, 8, gen_p, train_p)
-max_hours = max(r.epoch_time_hours for r in reports)
-bar_width = 40
-
-print("\ngroup_size -> epoch_time (hours)")
-for gs, r in zip(group_sizes, reports):
-    filled = int(bar_width * r.epoch_time_hours / max_hours) if max_hours > 0 else 0
-    bar = "\u2588" * filled
-    print(f"  {gs:2d}  {bar:<{bar_width}}  {r.epoch_time_hours:.1f}h")

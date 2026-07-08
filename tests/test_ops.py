@@ -1,11 +1,11 @@
-"""Tests for rl_perf.ops — operator cost model and roofline analysis."""
+"""Tests for llm_perf.ops — operator cost model and roofline analysis."""
 
 from __future__ import annotations
 
 import pytest
 
-from rl_perf.config import CalibrationConfig, HardwareConfig, Phase
-from rl_perf.ops import (
+from llm_perf.config import CalibrationConfig, HardwareConfig, Phase
+from llm_perf.ops import (
     OpCost,
     comm_time,
     op_allreduce,
@@ -170,7 +170,7 @@ def test_op_gqa_attention_prefill():
     assert cost.flops > 0
     assert cost.weight_bytes > 0
     # GQA should have fewer weight_bytes than MHA (fewer KV heads)
-    from rl_perf.ops import op_mha_attention
+    from llm_perf.ops import op_mha_attention
 
     mha_cost = op_mha_attention(
         num_heads=num_heads,
@@ -194,6 +194,45 @@ def test_op_swiglu():
     cost = op_swiglu_ffn(hidden, intermediate, batch_tokens, Phase.PREFILL)
     expected = 6 * hidden * intermediate * batch_tokens
     assert cost.flops == expected
+
+
+def test_op_swiglu_train_fwd_saves_intermediate_activation():
+    """TRAIN_FWD must retain the gate/up/gated intermediates (3·d_ff), not just
+    the h-sized output (regression: #1 activation under-estimation)."""
+    hidden, intermediate, batch_tokens = 4096, 11008, 256
+    fwd = op_swiglu_ffn(hidden, intermediate, batch_tokens, Phase.TRAIN_FWD)
+    assert fwd.output_bytes == pytest.approx(
+        batch_tokens * (hidden + 3 * intermediate) * 2
+    )
+    # inference keeps nothing
+    assert op_swiglu_ffn(hidden, intermediate, batch_tokens, Phase.PREFILL).output_bytes == 0
+
+
+def test_op_gqa_train_attends_to_full_context_via_kv_len():
+    """In prefill/training, kv_len sets the attended context length (the full
+    sequence under CP), so the attention-matrix FLOPs scale with kv_len, not
+    the local seq_len (regression: CP attention was computed over local keys)."""
+    H, G, d_h, d, b, s = 32, 8, 128, 4096, 2, 1024
+    local = op_gqa_attention(H, G, d_h, d, b, s, Phase.TRAIN_FWD)                # keys = s
+    full = op_gqa_attention(H, G, d_h, d, b, s, Phase.TRAIN_FWD, kv_len=4 * s)   # keys = 4s (cp=4)
+    d_qo = H * d_h
+    # only the attention-matrix term 4*d_qo*L*batch_tokens changes with L
+    extra = 4 * d_qo * (4 * s - s) * (b * s)
+    assert full.flops - local.flops == pytest.approx(extra)
+    # saved softmax-score activation also grows (queries × keys)
+    assert full.output_bytes > local.output_bytes
+
+
+def test_op_gqa_train_fwd_saves_qkv_and_scores():
+    """TRAIN_FWD attention retains QKV projections + softmax scores (a·s² term)."""
+    H, G, d_h, d, b, s = 32, 8, 128, 4096, 2, 512
+    fwd = op_gqa_attention(H, G, d_h, d, b, s, Phase.TRAIN_FWD)
+    d_qo, d_kv = H * d_h, G * d_h
+    expected = (b * s * (d + 2 * d_qo + 2 * d_kv) + b * H * s * s) * 2
+    assert fwd.output_bytes == pytest.approx(expected)
+    # score term dominates for long sequences → grows with seq²
+    long = op_gqa_attention(H, G, d_h, d, b, 4096, Phase.TRAIN_FWD)
+    assert long.output_bytes > 10 * fwd.output_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +268,35 @@ def test_op_moe():
 
     assert cost.flops == expected
     assert cost.flops > routed_flops  # shared + router adds to total
+
+
+def test_op_moe_ep_scales_routed_flops():
+    """With EP, an EP rank does 1/ep of routed compute; router stays global (#4)."""
+    h, d_e, E, top_k, bt = 4096, 2048, 64, 8, 1000
+    c1 = op_moe_ffn(h, d_e, E, 0, 0, top_k, bt, Phase.PREFILL, ep=1)
+    c8 = op_moe_ffn(h, d_e, E, 0, 0, top_k, bt, Phase.PREFILL, ep=8)
+    router = 2 * h * E * bt  # global, unchanged by ep
+    routed1 = 6 * h * d_e * top_k * bt
+    assert c1.flops == pytest.approx(routed1 + router)
+    assert c8.flops == pytest.approx(routed1 / 8 + router)
+    # local experts resident on an ep=8 rank → 1/8 the routed weight
+    assert c8.weight_bytes == pytest.approx(
+        (E // 8) * 3 * h * d_e * 2 + E * h * 2
+    )
+
+
+def test_op_moe_decode_reads_only_topk_experts():
+    """Decode is memory-bound and reads only the top_k activated experts (#8)."""
+    h, d_e, E, top_k, bt = 7168, 2048, 256, 8, 16
+    dec = op_moe_ffn(h, d_e, E, 0, 0, top_k, bt, Phase.DECODE, ep=1)
+    pref = op_moe_ffn(h, d_e, E, 0, 0, top_k, bt, Phase.PREFILL, ep=1)
+    # decode weight-read term = top_k experts (+ router), not all 256
+    io = 2 * bt * h * 2
+    expected_decode_weight = top_k * 3 * h * d_e * 2 + E * h * 2
+    assert dec.mem_rw == pytest.approx(expected_decode_weight + io)
+    assert dec.mem_rw < pref.mem_rw
+    # persistent weight_bytes still covers all resident experts (unchanged)
+    assert dec.weight_bytes == pytest.approx(E * 3 * h * d_e * 2 + E * h * 2)
 
 
 # ---------------------------------------------------------------------------
@@ -343,10 +411,10 @@ def test_comm_time(hw: HardwareConfig):
     # Inter-node should be slower (lower BW + latency)
     assert t_inter > t_intra
 
-    # Verify intra-node formula: comm_bytes / (bw * eff) only (no latency)
+    # Verify intra-node ring formula: bandwidth term + 2*(N-1) latency steps
     expected_intra = cost.comm_bytes / (
         hw.intra_node_bw_gb_s * 1e9 * hw.calibration.comm_efficiency
-    )
+    ) + 2 * (8 - 1) * (hw.intra_node_latency_us * 1e-6)
     assert t_intra == pytest.approx(expected_intra)
 
     # Zero comm_bytes => zero time
@@ -372,15 +440,14 @@ def test_comm_time_ring_vs_tree(hw: HardwareConfig):
     assert t_tree < t_ring
 
 
-def test_comm_time_intra_node_no_latency(hw: HardwareConfig):
-    """Intra-node communication has zero latency overhead."""
+def test_comm_time_intra_node_includes_latency(hw: HardwareConfig):
+    """Intra-node ring comm = bandwidth term + 2*(N-1) latency steps."""
     cost = OpCost(comm_bytes=1e9)
     t = comm_time(cost, hw, group_size=8, is_intra_node=True, algorithm="ring")
-    # Should be purely bandwidth-limited
-    expected_bw_time = 1e9 / (
+    expected = 1e9 / (
         hw.intra_node_bw_gb_s * 1e9 * hw.calibration.comm_efficiency
-    )
-    assert t == pytest.approx(expected_bw_time)
+    ) + 2 * (8 - 1) * (hw.intra_node_latency_us * 1e-6)
+    assert t == pytest.approx(expected)
 
 
 def test_comm_time_alltoall(hw: HardwareConfig):
@@ -501,6 +568,19 @@ def test_op_ring_cp_single_rank():
     assert cost.comm_bytes == 0
 
 
+def test_op_ring_cp_backward_doubles_forward():
+    """Ring-attention backward re-circulates K,V AND circulates dK,dV, so its
+    CP comm is 2× the forward (regression: backward was undercounted 1×)."""
+    seq_len, cp_size, kv_dim = 4096, 4, 1024
+    fwd = op_ring_cp(seq_len, cp_size, kv_dim, dtype_bytes=2, phase=Phase.TRAIN_FWD)
+    bwd = op_ring_cp(seq_len, cp_size, kv_dim, dtype_bytes=2, phase=Phase.TRAIN_BWD)
+    # forward equals the default (no-phase) volume
+    assert fwd.comm_bytes == pytest.approx(op_ring_cp(seq_len, cp_size, kv_dim).comm_bytes)
+    assert bwd.comm_bytes == pytest.approx(2 * fwd.comm_bytes)
+    # prefill/inference are forward-shaped (no doubling)
+    assert op_ring_cp(seq_len, cp_size, kv_dim, phase=Phase.PREFILL).comm_bytes == pytest.approx(fwd.comm_bytes)
+
+
 def test_op_ring_cp_comm_time(hw: HardwareConfig):
     cost = op_ring_cp(4096, 4, 1024, dtype_bytes=2)
     t = comm_time(cost, hw, group_size=4, is_intra_node=False, algorithm="ring_half")
@@ -526,3 +606,56 @@ def test_gqa_attention_flops_formula():
     expected_attn = 4 * d_qo * seq * batch_tokens  # uses d_qo, not d
     expected = expected_proj + expected_attn
     assert cost.flops == pytest.approx(expected)
+
+
+# ---------------------------------------------------------------------------
+# Decode reads the KV cache (memory traffic scales with context + batch)
+# ---------------------------------------------------------------------------
+
+
+def test_decode_attention_reads_kv_cache():
+    """Decode attention mem_rw must include KV cache reads that grow with kv_len.
+
+    Regression guard: without this, decode is dominated by fixed weight loads
+    and becomes insensitive to batch / context length (and thus to gen DP).
+    """
+    H, G, d_h, d, batch = 32, 8, 128, 4096, 16
+    short = op_gqa_attention(H, G, d_h, d, batch, 1, Phase.DECODE, kv_len=128)
+    long = op_gqa_attention(H, G, d_h, d, batch, 1, Phase.DECODE, kv_len=8192)
+    assert long.mem_rw > short.mem_rw
+    # Extra traffic = batch * Δkv_len * 2(K,V) * d_kv * dtype_bytes
+    d_kv = G * d_h
+    assert long.mem_rw - short.mem_rw == pytest.approx(
+        batch * (8192 - 128) * 2 * d_kv * 2
+    )
+
+
+def test_prefill_attention_no_kv_cache_read():
+    """Prefill does not add a separate KV-cache read term (self-attention)."""
+    H, G, d_h, d, batch = 32, 8, 128, 4096, 2
+    a = op_gqa_attention(H, G, d_h, d, batch, 512, Phase.PREFILL)
+    b = op_gqa_attention(H, G, d_h, d, batch, 512, Phase.PREFILL, kv_len=8192)
+    assert a.mem_rw == pytest.approx(b.mem_rw)
+
+
+def test_dsa_decode_models_decoupled_rope():
+    """DSA decode must model the MLA-style decoupled RoPE: rope projection in
+    weight + FLOPs, and the rope key (∝ rope_dim) in the KV-cache read."""
+    from llm_perf.ops import op_dsa_attention
+
+    H, Nq, r = 7168, 128, 64
+    base = dict(
+        hidden_size=H, num_heads=Nq, head_dim=128, q_lora_rank=1536,
+        o_lora_rank=512, o_groups=8, compress_ratio=4, compress_c_kv=512,
+        compress_coeff=1.0, index_n_heads=64, index_head_dim=128, index_topk=512,
+        window_size=4096, batch=16, seq_len=1, phase=Phase.DECODE, kv_len=4096,
+    )
+    a = op_dsa_attention(**base, rope_dim=0)
+    b = op_dsa_attention(**base, rope_dim=r)
+    # rope projection weight: Q rope (H*Nq*r) + K rope (H*r)
+    w_delta = (H * Nq * r + H * r) * 2
+    assert b.weight_bytes - a.weight_bytes == pytest.approx(w_delta)
+    # mem_rw delta = weight delta + KV rope-key read (batch*L*rope_dim*dtype)
+    kv_delta = 16 * 4096 * r * 2
+    assert b.mem_rw - a.mem_rw == pytest.approx(w_delta + kv_delta)
+    assert b.flops > a.flops  # rope projection FLOPs added

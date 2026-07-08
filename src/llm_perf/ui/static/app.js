@@ -1,5 +1,5 @@
 /**
- * rl-perf SPA — Application Logic
+ * llm-perf SPA — Application Logic
  *
  * Handles: accordion, tabs, form state, API calls, Plotly charts.
  */
@@ -12,7 +12,28 @@ const state = {
   lastResult: null,
   lastSearch: null,
   hasRun: false,
+  activeParPhase: 'train',
+  scenario: 'post_training', // 'inference' | 'pretraining' | 'post_training'
   modified: { model: false, hardware: false, rl: false, search: false },
+};
+
+/* Per-scenario UI config: brand tagline, RL section title, KPI cards. */
+const SCENARIOS = {
+  inference: {
+    tagline: 'Inference Performance Modeling',
+    rlTitle: 'Workload',
+    parLegend: 'Parallelism (generation)',
+  },
+  pretraining: {
+    tagline: 'Pretraining Performance Modeling',
+    rlTitle: 'Training',
+    parLegend: 'Parallelism (training)',
+  },
+  post_training: {
+    tagline: 'Post-Training (RL) Performance Modeling',
+    rlTitle: 'RL Training',
+    parLegend: 'Parallelism',
+  },
 };
 
 /* ── DOM refs ─────────────────────────────────────────── */
@@ -24,14 +45,130 @@ document.addEventListener('DOMContentLoaded', async () => {
   initAccordion();
   initTabs();
   initDrawer();
+  initScenarioTabs();
   initSegmentedControls();
   initConditionalFields();
   initAutoComputed();
   initButtons();
   initJsonEditor();
+  applyScenario('post_training', { rerun: false });
   await loadConfigs();
   initTemplateListener();
 });
+
+/* ── Scenario Tabs ────────────────────────────────────── */
+function initScenarioTabs() {
+  $$('.scenario-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const scn = tab.dataset.scenario;
+      if (scn === state.scenario) return;
+      applyScenario(scn, { rerun: true });
+    });
+  });
+}
+
+function applyScenario(scn, { rerun = false } = {}) {
+  state.scenario = scn;
+  const cfg = SCENARIOS[scn] || SCENARIOS.post_training;
+
+  // Active tab styling
+  $$('.scenario-tab').forEach((t) =>
+    t.classList.toggle('active', t.dataset.scenario === scn)
+  );
+
+  // Header tagline + RL section title + parallelism legend
+  const tagline = $('#brand-tagline');
+  if (tagline) tagline.textContent = cfg.tagline;
+  const rlTitle = $('#rl-section-title');
+  if (rlTitle) rlTitle.textContent = cfg.rlTitle;
+  const parLegend = $('#parallelism-legend');
+  if (parLegend) parLegend.textContent = cfg.parLegend;
+
+  applyScenarioVisibility(scn);
+  configureKPIs(scn);
+
+  // Reset chart back to Timeline (search-results may be hidden now)
+  const activeTab = $('.chart-tab.active');
+  if (activeTab && activeTab.classList.contains('hidden')) {
+    $$('.chart-tab').forEach((t) => t.classList.remove('active'));
+    $$('.chart-panel').forEach((p) => p.classList.remove('active'));
+    $('.chart-tab[data-tab="timeline"]').classList.add('active');
+    $('#panel-timeline').classList.add('active');
+  }
+
+  if (rerun && state.hasRun) {
+    runAnalysis();
+  }
+}
+
+/* Toggle elements carrying a data-scn attribute for the active scenario. */
+function applyScenarioVisibility(scn) {
+  $$('[data-scn]').forEach((el) => {
+    const scopes = el.dataset.scn.split(/\s+/).filter(Boolean);
+    el.classList.toggle('hidden', !scopes.includes(scn));
+  });
+
+  // Parallelism panels: post-training uses the Train/Gen/Ref switcher;
+  // inference shows only the gen panel, pretraining only the train panel.
+  const panels = {
+    train: $('#par-panel-train'),
+    gen: $('#par-panel-gen'),
+    ref: $('#par-panel-ref'),
+  };
+  if (scn === 'inference') {
+    panels.train.classList.add('hidden');
+    panels.gen.classList.remove('hidden');
+    panels.ref.classList.add('hidden');
+  } else if (scn === 'pretraining') {
+    panels.train.classList.remove('hidden');
+    panels.gen.classList.add('hidden');
+    panels.ref.classList.add('hidden');
+  } else {
+    // post_training: honor the active phase from the switcher
+    const phase = state.activeParPhase;
+    panels.train.classList.toggle('hidden', phase !== 'train');
+    panels.gen.classList.toggle('hidden', phase !== 'gen');
+    panels.ref.classList.toggle('hidden', phase !== 'ref');
+  }
+}
+
+/* Configure the KPI card labels (and which are visible) per scenario. */
+const KPI_CONFIG = {
+  inference: [
+    { id: 'kpi-epoch', label: 'Gen Time' },
+    { id: 'kpi-gen', label: 'Gen TPS' },
+    { id: 'kpi-train', label: 'Samples/s' },
+    { id: 'kpi-ref', label: 'KV Cache' },
+  ],
+  pretraining: [
+    { id: 'kpi-epoch', label: 'Step Time' },
+    { id: 'kpi-gen', label: 'Train TPS' },
+    { id: 'kpi-train', label: 'Samples/s' },
+    { id: 'kpi-ref', label: 'Train Mem' },
+  ],
+  post_training: [
+    { id: 'kpi-epoch', label: 'Step Time' },
+    { id: 'kpi-gen', label: 'Gen TPS' },
+    { id: 'kpi-train', label: 'Train TPS' },
+    { id: 'kpi-ref', label: 'Ref TPS' },
+  ],
+};
+
+function configureKPIs(scn) {
+  const cfg = KPI_CONFIG[scn] || KPI_CONFIG.post_training;
+  cfg.forEach((k) => {
+    const card = $(`#${k.id}`);
+    if (!card) return;
+    card.classList.remove('hidden');
+    const labelEl = card.querySelector('.kpi-label');
+    if (labelEl) labelEl.textContent = k.label;
+    if (!state.hasRun) {
+      card.querySelector('.kpi-value').innerHTML = '&mdash;';
+      card.querySelector('.kpi-detail').textContent = 'awaiting analysis';
+      card.dataset.status = 'neutral';
+    }
+  });
+}
 
 /* ── Accordion ────────────────────────────────────────── */
 function initAccordion() {
@@ -126,6 +263,25 @@ function initSegmentedControls() {
       });
     });
   }
+
+  // Parallelism phase
+  const parPhase = $('#par-phase');
+  if (parPhase) {
+    parPhase.querySelectorAll('.seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        parPhase.querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const val = btn.dataset.value;
+        state.activeParPhase = val;
+
+        $('#par-panel-train').classList.toggle('hidden', val !== 'train');
+        $('#par-panel-gen').classList.toggle('hidden', val !== 'gen');
+        $('#par-panel-ref').classList.toggle('hidden', val !== 'ref');
+
+        markModified('hardware');
+      });
+    });
+  }
 }
 
 /* ── Conditional Fields ───────────────────────────────── */
@@ -134,6 +290,7 @@ function initConditionalFields() {
   const ffnSelect = $('#ffn-type');
   const residualSelect = $('#residual-type');
   const specDecode = $('#spec-decode');
+  const hasMtp = $('#has-mtp-aux');
 
   if (attnSelect) {
     attnSelect.addEventListener('change', () => {
@@ -159,6 +316,12 @@ function initConditionalFields() {
       markModified('rl');
     });
   }
+  if (hasMtp) {
+    hasMtp.addEventListener('change', () => {
+      updateConditionalFields();
+      markModified('model');
+    });
+  }
 
   // Track all input changes for modification dots
   $$('.accordion-section[data-section="model"] input, .accordion-section[data-section="model"] select').forEach((el) => {
@@ -180,25 +343,80 @@ function updateConditionalFields() {
   const ffn = $('#ffn-type').value;
   const residual = $('#residual-type').value;
 
-  $('#mla-fields').classList.toggle('hidden', attn !== 'MLA');
-  $('#swa-fields').classList.toggle('hidden', attn !== 'SWA');
+  // DSA reuses the compression dims (MLA fields) and the window (SWA field),
+  // plus its own dsa-fields block.
+  $('#mla-fields').classList.toggle('hidden', attn !== 'MLA' && attn !== 'DSA');
+  $('#swa-fields').classList.toggle('hidden', attn !== 'SWA' && attn !== 'DSA');
+  $('#dsa-fields').classList.toggle('hidden', attn !== 'DSA');
   $('#moe-fields').classList.toggle('hidden', ffn !== 'MoE');
   $('#mhc-fields').classList.toggle('hidden', residual !== 'mHC');
+
+  // When switching attention type, update num_kv_heads and type-specific params:
+  // - MHA: kv_heads must equal num_heads
+  // - GQA: kv_heads < num_heads (keep current or default to common ratio)
+  // - MLA: kv_heads not used; auto-fill kv_compression_dim etc. if zero
+  // - SWA: same kv_heads as GQA; auto-fill window_size if zero
+  const numHeads = intVal('num-heads');
+  const kvHeadsEl = $('#num-kv-heads');
+  if (attn === 'MHA') {
+    kvHeadsEl.value = numHeads;
+  } else if (attn === 'GQA' || attn === 'SWA') {
+    // If current kv_heads equals num_heads (was MHA), reset to a typical GQA ratio
+    if (intVal('num-kv-heads') === numHeads || intVal('num-kv-heads') === 0) {
+      kvHeadsEl.value = Math.max(1, Math.round(numHeads / 8));
+    }
+  }
+  // MLA: auto-fill compression dims if they are zero
+  if (attn === 'MLA') {
+    const hiddenSize = intVal('hidden-size');
+    if (intVal('kv-compression-dim') === 0) {
+      $('#kv-compression-dim').value = Math.round(hiddenSize / 4);
+    }
+    if (intVal('query-compression-dim') === 0) {
+      $('#query-compression-dim').value = Math.round(hiddenSize / 3);
+    }
+    if (intVal('rope-dim') === 0) {
+      $('#rope-dim').value = 64;
+    }
+  }
+  // SWA: auto-fill window_size if zero
+  if (attn === 'SWA') {
+    if (intVal('window-size') === 0) {
+      $('#window-size').value = 4096;
+    }
+  }
+
+  // Update layers-summary badge to reflect the current attention type
+  updateLayersSummaryBadge(attn);
+
+  // MTP auxiliary sub-fields
+  const hasMtp = $('#has-mtp-aux');
+  if (hasMtp) {
+    const mtpFields = $('#mtp-aux-fields');
+    const mtpSubFields = mtpFields.querySelectorAll('.field:not(:first-child)');
+    mtpSubFields.forEach((el) => el.classList.toggle('hidden', !hasMtp.checked));
+  }
 }
 
 /* ── Auto-computed Fields ─────────────────────────────── */
 function initAutoComputed() {
-  // DP = total_devices / (TP * PP * EP)
-  const recomputeDP = () => {
+  // DP = total_devices / (TP * PP * CP). EP shares the DP devices (experts are
+  // split within the data-parallel group), so it does NOT divide device count.
+  const recomputeDP = (phase) => {
     const total = intVal('total-devices');
-    const tp = intVal('par-tp');
-    const pp = intVal('par-pp');
-    const ep = intVal('par-ep');
-    const divisor = tp * pp * ep;
-    const dp = divisor > 0 ? Math.floor(total / divisor) : total;
-    $('#par-dp').value = dp;
+    const tp = intVal(`${phase}-tp`);
+    const pp = intVal(`${phase}-pp`);
+    const cp = intVal(`${phase}-cp`);
+    const divisor = tp * pp * cp;
+    const dp = divisor > 0 ? Math.max(1, Math.floor(total / divisor)) : total;
+    $(`#${phase}-dp`).value = dp;
+  };
+
+  const recomputeAllDP = () => {
+    ['train', 'gen', 'ref'].forEach(recomputeDP);
 
     // Nodes
+    const total = intVal('total-devices');
     const perNode = intVal('devices-per-node');
     const nodes = perNode > 0 ? Math.ceil(total / perNode) : 1;
     $('#num-nodes').value = nodes;
@@ -206,22 +424,35 @@ function initAutoComputed() {
     updateHardwareSummary();
   };
 
-  ['total-devices', 'par-tp', 'par-pp', 'par-ep'].forEach((id) => {
+  ['total-devices'].forEach((id) => {
     const el = $(`#${id}`);
-    if (el) el.addEventListener('input', recomputeDP);
+    if (el) el.addEventListener('input', recomputeAllDP);
   });
 
-  // Total responses = prompts * group_size
-  const recomputeResponses = () => {
-    const prompts = intVal('total-prompts');
-    const group = intVal('group-size');
-    $('#total-responses').value = prompts * group;
+  // Train phase inputs
+  ['train-tp', 'train-pp', 'train-ep', 'train-cp'].forEach((id) => {
+    const el = $(`#${id}`);
+    if (el) el.addEventListener('input', () => recomputeDP('train'));
+  });
+  // Gen phase inputs
+  ['gen-tp', 'gen-pp', 'gen-ep', 'gen-cp'].forEach((id) => {
+    const el = $(`#${id}`);
+    if (el) el.addEventListener('input', () => recomputeDP('gen'));
+  });
+  // Ref phase inputs
+  ['ref-tp', 'ref-pp', 'ref-ep', 'ref-cp'].forEach((id) => {
+    const el = $(`#${id}`);
+    if (el) el.addEventListener('input', () => recomputeDP('ref'));
+  });
+
+  // Group size change updates RL summary
+  const recomputeRLSummary = () => {
     updateRLSummary();
   };
 
-  ['total-prompts', 'group-size'].forEach((id) => {
+  ['group-size'].forEach((id) => {
     const el = $(`#${id}`);
-    if (el) el.addEventListener('input', recomputeResponses);
+    if (el) el.addEventListener('input', recomputeRLSummary);
   });
 
   // Hardware profile change
@@ -229,13 +460,11 @@ function initAutoComputed() {
     const prof = state.hardware[$('#hw-profile').value];
     if (prof) {
       $('#devices-per-node').value = prof.devices_per_node;
-      recomputeDP();
+      recomputeAllDP();
     }
     markModified('hardware');
   });
 
-  // Deploy mode change
-  $('#deploy-mode').addEventListener('change', () => updateRLSummary());
   $('#ref-model').addEventListener('change', () => updateRLSummary());
 }
 
@@ -248,6 +477,25 @@ function updateModelSummary() {
   $('#model-summary').textContent = `${name} \u00b7 ${layers}L \u00b7 ${attn} \u00b7 ${dtype}`;
 }
 
+function updateLayersSummaryBadge(attn) {
+  const badge = $('#layers-summary-badge');
+  const field = $('#field-layers-summary');
+  if (!badge || !field) return;
+
+  const current = badge.textContent.trim();
+  if (!current) return;
+
+  // Replace the attention type in the summary string.
+  // Format: "4x GQA+SwiGLU, 47x GQA+MoE E80"
+  // → "4x MHA+SwiGLU, 47x MHA+MoE E80" etc.
+  const knownAttnTypes = ['MHA', 'GQA', 'MLA', 'SWA'];
+  const updated = current.replace(
+    new RegExp('\\b(' + knownAttnTypes.join('|') + ')\\b', 'g'),
+    attn
+  );
+  badge.textContent = updated;
+}
+
 function updateHardwareSummary() {
   const hw = $('#hw-profile').value;
   const devices = $('#total-devices').value;
@@ -256,12 +504,10 @@ function updateHardwareSummary() {
 }
 
 function updateRLSummary() {
-  const prompts = intVal('total-prompts');
-  const promptStr = prompts >= 1000 ? `${Math.round(prompts / 1000)}k` : prompts;
+  const trainBatch = intVal('train-batch-size');
   const group = $('#group-size').value;
-  const mode = $('#deploy-mode').value === 'colocated' ? 'colocated' : 'separate';
   const ref = $('#ref-model').checked ? 'ref model' : 'no ref';
-  $('#rl-summary').textContent = `${promptStr} prompts \u00b7 grp=${group} \u00b7 ${mode} \u00b7 ${ref}`;
+  $('#rl-summary').textContent = `batch=${trainBatch} \u00b7 grp=${group} \u00b7 ${ref}`;
 }
 
 function updateSearchSummary() {
@@ -302,6 +548,16 @@ function resetModified() {
 }
 
 /* ── Config Loading ───────────────────────────────────── */
+/* Find the runtime preset (model + hardware + parallelism + RL, matching the
+   demo configs) for a model-template name. Preset keys carry a device suffix
+   like "DeepSeekV3-671B (128x 910C)", so match by exact name or "<name> ("
+   prefix — this makes selecting a model load the same config the demo uses. */
+function findPresetForModel(name) {
+  if (state.presets[name]) return state.presets[name];
+  const key = Object.keys(state.presets).find((k) => k.startsWith(name + ' ('));
+  return key ? state.presets[key] : null;
+}
+
 async function loadConfigs() {
   try {
     const [modelsResp, hwResp, presetsResp] = await Promise.all([
@@ -327,11 +583,7 @@ async function loadConfigs() {
     const firstPreset = Object.keys(state.presets)[0];
     if (firstPreset) {
       const templateVal = $('#model-template').value;
-      if (state.presets[templateVal]) {
-        applyPreset(state.presets[templateVal]);
-      } else {
-        applyPreset(state.presets[firstPreset]);
-      }
+      applyPreset(findPresetForModel(templateVal) || state.presets[firstPreset]);
       // Auto-run prediction on load
       await runAnalysis();
     } else {
@@ -344,6 +596,21 @@ async function loadConfigs() {
   } catch (e) {
     console.error('Failed to load configs:', e);
   }
+}
+
+/* Fill the DSA-specific form fields from a layer object (shared by template /
+   preset / HF loaders). Safe to call for non-DSA layers (values default to 0). */
+function applyDsaFields(layer) {
+  if (!layer) return;
+  $('#compress-ratio').value = layer.compress_ratio || 0;
+  $('#compress-c-kv').value = layer.compress_c_kv || 0;
+  $('#compress-coeff').value = layer.compress_coeff || 0;
+  $('#index-n-heads').value = layer.index_n_heads || 0;
+  $('#index-head-dim').value = layer.index_head_dim || 0;
+  $('#index-topk').value = layer.index_topk || 0;
+  $('#q-lora-rank').value = layer.q_lora_rank || 0;
+  $('#o-lora-rank').value = layer.o_lora_rank || 0;
+  $('#o-groups').value = layer.o_groups || 0;
 }
 
 function applyModelTemplate(name) {
@@ -374,6 +641,24 @@ function applyModelTemplate(name) {
     $('#rope-dim').value = t.layer.rope_dim || 0;
     $('#window-size').value = t.layer.window_size || 0;
     $('#mhc-expansion').value = t.layer.mhc_expansion || 4;
+    applyDsaFields(t.layer);
+  }
+
+  // Auxiliary
+  if (t.auxiliary && t.auxiliary.mtp_depth) {
+    $('#mtp-aux-fields').classList.remove('hidden');
+    $('#has-mtp-aux').checked = true;
+    $('#mtp-depth').value = t.auxiliary.mtp_depth;
+  } else {
+    $('#has-mtp-aux').checked = false;
+  }
+
+  // Layers summary badge
+  if (t.layers_summary) {
+    $('#field-layers-summary').classList.remove('hidden');
+    $('#layers-summary-badge').textContent = t.layers_summary;
+  } else {
+    $('#field-layers-summary').classList.add('hidden');
   }
 
   updateConditionalFields();
@@ -384,8 +669,9 @@ function initTemplateListener() {
   $('#model-template').addEventListener('change', async (e) => {
     const name = e.target.value;
     // If a full preset exists for this template, apply it and auto-run
-    if (state.presets[name]) {
-      applyPreset(state.presets[name]);
+    const preset = findPresetForModel(name);
+    if (preset) {
+      applyPreset(preset);
       await runAnalysis();
     } else {
       applyModelTemplate(name);
@@ -411,9 +697,32 @@ function initButtons() {
   });
 }
 
+/* ── Build Parallelism Input ──────────────────────────── */
+function buildParallelismInput(phase) {
+  const prefix = phase;
+  return {
+    tp: intVal(`${prefix}-tp`),
+    pp: intVal(`${prefix}-pp`),
+    dp: intVal(`${prefix}-dp`),
+    ep: intVal(`${prefix}-ep`),
+    cp: intVal(`${prefix}-cp`),
+    cp_type: phase === 'train' ? $('#train-cp-type').value : 'ring',
+    sp: phase === 'train' ? $('#train-sp').checked : false,
+    zero_stage: phase === 'train' ? intVal('train-zero-stage') : 0,
+    pp_schedule: phase === 'train' ? $('#train-pp-schedule').value : '1f1b',
+    recompute_attention: phase === 'train' ? $('#train-recompute-attn').checked : false,
+    full_recomputation: phase === 'train' ? $('#train-full-recompute').checked : false,
+    optimizer_offload: phase === 'train' ? $('#train-opt-offload').checked : false,
+    activation_offload: phase === 'train' ? $('#train-act-offload').checked : false,
+    param_offload: phase === 'train' ? $('#train-param-offload').checked : false,
+    grad_offload: phase === 'train' ? $('#train-grad-offload').checked : false,
+  };
+}
+
 /* ── Build Request Payloads ───────────────────────────── */
 function buildPredictRequest() {
-  return {
+  const req = {
+    scenario: state.scenario,
     model: {
       name: $('#model-name').value,
       hidden_size: intVal('hidden-size'),
@@ -438,27 +747,23 @@ function buildPredictRequest() {
         rope_dim: intVal('rope-dim'),
         window_size: intVal('window-size'),
         mhc_expansion: intVal('mhc-expansion'),
+        compress_ratio: intVal('compress-ratio'),
+        compress_c_kv: intVal('compress-c-kv'),
+        compress_coeff: parseFloat($('#compress-coeff').value) || 0,
+        index_n_heads: intVal('index-n-heads'),
+        index_head_dim: intVal('index-head-dim'),
+        index_topk: intVal('index-topk'),
+        q_lora_rank: intVal('q-lora-rank'),
+        o_lora_rank: intVal('o-lora-rank'),
+        o_groups: intVal('o-groups'),
       },
     },
     hardware: $('#hw-profile').value,
     total_devices: intVal('total-devices'),
-    parallelism: {
-      tp: intVal('par-tp'),
-      pp: intVal('par-pp'),
-      dp: intVal('par-dp'),
-      ep: intVal('par-ep'),
-      cp: intVal('par-cp'),
-      cp_type: $('#cp-type').value,
-      sp: $('#par-sp').checked,
-      zero_stage: intVal('zero-stage'),
-      pp_schedule: $('#pp-schedule').value,
-      recompute_attention: $('#recompute-attn').checked,
-      full_recomputation: $('#full-recompute').checked,
-      optimizer_offload: $('#opt-offload').checked,
-      activation_offload: $('#act-offload').checked,
-    },
+    parallelism: buildParallelismInput('train'),
+    gen_parallelism: buildParallelismInput('gen'),
+    ref_parallelism: buildParallelismInput('ref'),
     rl: {
-      total_prompts: intVal('total-prompts'),
       group_size: intVal('group-size'),
       avg_prompt_len: intVal('avg-prompt-len'),
       avg_response_len: intVal('avg-response-len'),
@@ -466,14 +771,29 @@ function buildPredictRequest() {
       std_response_len: intValOrNull('std-response-len'),
       train_micro_batch_size: intVal('train-mbs'),
       gradient_accumulation_steps: intVal('grad-accum'),
+      train_batch_size: intVal('train-batch-size'),
       gen_batch_size: intVal('gen-batch-size'),
-      colocated: $('#deploy-mode').value === 'colocated',
       reference_model: $('#ref-model').checked,
       ref_offload_cpu: $('#ref-offload').checked,
       use_speculative_decoding: $('#spec-decode').checked,
       mtp_acceptance_len: $('#spec-decode').checked ? intValOrNull('mtp-acceptance-len') : null,
     },
   };
+
+  // Auxiliary
+  if ($('#has-mtp-aux') && $('#has-mtp-aux').checked) {
+    req.model.auxiliary = { mtp_depth: intVal('mtp-depth') };
+  }
+
+  // Layers summary — always send if present. The backend _expand_layers_summary
+  // now respects the user's layer.attention override (only FFN structure comes
+  // from the summary string).
+  const badge = $('#layers-summary-badge');
+  if (badge && badge.textContent.trim()) {
+    req.model.layers_summary = badge.textContent.trim();
+  }
+
+  return req;
 }
 
 function getSearchMode() {
@@ -648,6 +968,20 @@ function applyHFData(data) {
     $('#rope-dim').value = data.layer.rope_dim || 0;
     $('#window-size').value = data.layer.window_size || 0;
     $('#mhc-expansion').value = data.layer.mhc_expansion || 4;
+    applyDsaFields(data.layer);
+  }
+
+  // Auxiliary
+  if (data.auxiliary && data.auxiliary.mtp_depth) {
+    $('#mtp-aux-fields').classList.remove('hidden');
+    $('#has-mtp-aux').checked = true;
+    $('#mtp-depth').value = data.auxiliary.mtp_depth;
+  }
+
+  // Layers summary
+  if (data.layers_summary) {
+    $('#field-layers-summary').classList.remove('hidden');
+    $('#layers-summary-badge').textContent = data.layers_summary;
   }
 
   updateConditionalFields();
@@ -655,6 +989,34 @@ function applyHFData(data) {
 }
 
 /* ── Preset Application ──────────────────────────────── */
+function applyParallelismToPanel(phase, config) {
+  const prefix = phase;
+  $(`#${prefix}-tp`).value = config.tp || 1;
+  $(`#${prefix}-pp`).value = config.pp || 1;
+  $(`#${prefix}-ep`).value = config.ep || 1;
+  $(`#${prefix}-cp`).value = config.cp || 1;
+
+  // If preset provides an explicit DP value, set it and mark as explicit
+  // so recomputeDPFromPreset won't overwrite it.
+  if (config.dp !== undefined && config.dp !== null) {
+    $(`#${prefix}-dp`).value = config.dp;
+    $(`#${prefix}-dp`).dataset.explicit = 'true';
+  }
+
+  if (phase === 'train') {
+    $('#train-cp-type').value = config.cp_type || 'ring';
+    $('#train-sp').checked = !!config.sp;
+    $('#train-zero-stage').value = config.zero_stage || 0;
+    $('#train-pp-schedule').value = config.pp_schedule || '1f1b';
+    $('#train-recompute-attn').checked = !!config.recompute_attention;
+    $('#train-full-recompute').checked = !!config.full_recomputation;
+    $('#train-opt-offload').checked = !!config.optimizer_offload;
+    $('#train-act-offload').checked = !!config.activation_offload;
+    $('#train-param-offload').checked = !!config.param_offload;
+    $('#train-grad-offload').checked = !!config.grad_offload;
+  }
+}
+
 function applyPreset(preset) {
   // Apply model params
   if (preset.model) {
@@ -683,6 +1045,24 @@ function applyPreset(preset) {
       $('#rope-dim').value = m.layer.rope_dim || 0;
       $('#window-size').value = m.layer.window_size || 0;
       $('#mhc-expansion').value = m.layer.mhc_expansion || 4;
+      applyDsaFields(m.layer);
+    }
+
+    // Auxiliary
+    if (m.auxiliary && m.auxiliary.mtp_depth) {
+      $('#mtp-aux-fields').classList.remove('hidden');
+      $('#has-mtp-aux').checked = true;
+      $('#mtp-depth').value = m.auxiliary.mtp_depth;
+    } else {
+      $('#has-mtp-aux').checked = false;
+    }
+
+    // Layers summary
+    if (m.layers_summary) {
+      $('#field-layers-summary').classList.remove('hidden');
+      $('#layers-summary-badge').textContent = m.layers_summary;
+    } else {
+      $('#field-layers-summary').classList.add('hidden');
     }
   }
 
@@ -698,37 +1078,42 @@ function applyPreset(preset) {
     $('#total-devices').value = preset.total_devices;
   }
 
-  // Apply parallelism
+  // Apply train parallelism
   if (preset.parallelism) {
-    const p = preset.parallelism;
-    $('#par-tp').value = p.tp || 1;
-    $('#par-pp').value = p.pp || 1;
-    $('#par-ep').value = p.ep || 1;
-    $('#par-cp').value = p.cp || 1;
-    $('#cp-type').value = p.cp_type || 'ring';
-    $('#par-sp').checked = !!p.sp;
-    $('#zero-stage').value = p.zero_stage || 0;
-    $('#pp-schedule').value = p.pp_schedule || '1f1b';
-    $('#recompute-attn').checked = !!p.recompute_attention;
-    $('#full-recompute').checked = !!p.full_recomputation;
-    $('#opt-offload').checked = !!p.optimizer_offload;
-    $('#act-offload').checked = !!p.activation_offload;
+    applyParallelismToPanel('train', preset.parallelism);
+  }
+
+  // Apply gen parallelism (explicit or derived from train)
+  if (preset.gen_parallelism) {
+    applyParallelismToPanel('gen', preset.gen_parallelism);
+  } else if (preset.parallelism) {
+    // Default gen parallelism = full train parallelism (tp/pp/ep/cp), matching
+    // the demo; dp is recomputed from total devices.
+    const pc = preset.parallelism;
+    applyParallelismToPanel('gen', { tp: pc.tp || 1, pp: pc.pp || 1, ep: pc.ep || 1, cp: pc.cp || 1 });
+  }
+
+  // Apply ref parallelism (explicit or derived from train TP)
+  if (preset.ref_parallelism) {
+    applyParallelismToPanel('ref', preset.ref_parallelism);
+  } else if (preset.parallelism) {
+    // Default ref parallelism = full train parallelism (matches the demo).
+    const pc = preset.parallelism;
+    applyParallelismToPanel('ref', { tp: pc.tp || 1, pp: pc.pp || 1, ep: pc.ep || 1, cp: pc.cp || 1 });
   }
 
   // Apply RL config
   if (preset.rl) {
     const r = preset.rl;
-    $('#total-prompts').value = r.total_prompts || 10000;
     $('#group-size').value = r.group_size || 8;
-    $('#total-responses').value = (r.total_prompts || 10000) * (r.group_size || 8);
     $('#avg-prompt-len').value = r.avg_prompt_len || 512;
     $('#avg-response-len').value = r.avg_response_len || 2048;
     $('#max-response-len').value = r.max_response_len || 4096;
     $('#std-response-len').value = r.std_response_len || '';
     $('#train-mbs').value = r.train_micro_batch_size || 4;
     $('#grad-accum').value = r.gradient_accumulation_steps || 1;
+    $('#train-batch-size').value = r.train_batch_size || 36;
     $('#gen-batch-size').value = r.gen_batch_size || 64;
-    $('#deploy-mode').value = r.colocated ? 'colocated' : 'separate';
     $('#ref-model').checked = r.reference_model !== false;
     $('#ref-offload').checked = !!r.ref_offload_cpu;
     $('#spec-decode').checked = !!r.use_speculative_decoding;
@@ -750,12 +1135,20 @@ function applyPreset(preset) {
 
 function recomputeDPFromPreset() {
   const total = intVal('total-devices');
-  const tp = intVal('par-tp');
-  const pp = intVal('par-pp');
-  const ep = intVal('par-ep');
-  const divisor = tp * pp * ep;
-  const dp = divisor > 0 ? Math.floor(total / divisor) : total;
-  $('#par-dp').value = dp;
+  ['train', 'gen', 'ref'].forEach((phase) => {
+    const dpEl = $(`#${phase}-dp`);
+    // If the preset already set an explicit DP value (non-default), keep it
+    if (dpEl && dpEl.dataset.explicit === 'true') {
+      delete dpEl.dataset.explicit;
+      return;
+    }
+    const tp = intVal(`${phase}-tp`);
+    const pp = intVal(`${phase}-pp`);
+    const cp = intVal(`${phase}-cp`);
+    const divisor = tp * pp * cp;  // EP shares DP devices, not counted here
+    const dp = divisor > 0 ? Math.max(1, Math.floor(total / divisor)) : total;
+    dpEl.value = dp;
+  });
 
   const perNode = intVal('devices-per-node');
   const nodes = perNode > 0 ? Math.ceil(total / perNode) : 1;
@@ -771,6 +1164,8 @@ function applyConfigToForm(config) {
       hardware: config.hardware,
       total_devices: config.total_devices,
       parallelism: config.parallelism,
+      gen_parallelism: config.gen_parallelism,
+      ref_parallelism: config.ref_parallelism,
       rl: config.rl,
     };
     applyPreset(preset);
@@ -872,49 +1267,99 @@ function hideEmptyState() {
 
 /* ── KPI Rendering ────────────────────────────────────── */
 function renderKPIs(kpis, memory) {
-  const feasible = kpis.feasible && memory.train_feasible && memory.gen_feasible;
-  const withinBudget = kpis.within_budget;
+  if (state.scenario === 'inference') return renderKPIsInference(kpis, memory);
+  if (state.scenario === 'pretraining') return renderKPIsPretraining(kpis, memory);
 
-  // Epoch Time
+  const feasible = kpis.feasible && memory.train_feasible && memory.gen_feasible && memory.ref_feasible;
+
+  // Step Time
+  const reshardS = (kpis.reshard_actor_sync_seconds || 0);
+  const stepDetail = feasible ? 'Feasible' : 'Infeasible';
   setKPI('kpi-epoch', {
-    value: `${kpis.epoch_time_hours.toFixed(2)}h`,
-    detail: feasible
-      ? withinBudget ? 'Feasible, within budget' : 'Feasible, over budget'
-      : 'Infeasible',
-    status: feasible ? (withinBudget ? 'success' : 'warning') : 'error',
+    value: `${kpis.step_time_seconds.toFixed(1)}s`,
+    detail: stepDetail + (reshardS > 0 ? ` | reshard: ${reshardS.toFixed(1)}s` : ''),
+    status: feasible ? 'success' : 'error',
   });
 
   // Gen TPS
   setKPI('kpi-gen', {
     value: formatNumber(kpis.gen_tps_target),
-    detail: `gen: ${kpis.gen_time_hours.toFixed(2)}h`,
+    detail: `gen: ${kpis.gen_time_seconds.toFixed(1)}s`,
     status: memory.gen_feasible ? 'success' : 'error',
   });
 
   // Train TPS
   setKPI('kpi-train', {
     value: formatNumber(kpis.train_tps_target),
-    detail: `train: ${kpis.train_time_hours.toFixed(2)}h`,
+    detail: `train: ${kpis.train_time_seconds.toFixed(1)}s`,
     status: memory.train_feasible ? 'success' : 'error',
   });
 
-  // Bottleneck
-  const slackPct = (kpis.bottleneck_slack * 100).toFixed(1);
-  setKPI('kpi-bottleneck', {
-    value: capitalize(kpis.bottleneck),
-    detail: `${slackPct}% slack`,
-    status: 'warning',
+  // Ref TPS
+  setKPI('kpi-ref', {
+    value: formatNumber(kpis.ref_tps_target),
+    detail: `ref: ${kpis.ref_time_seconds.toFixed(1)}s`,
+    status: memory.ref_feasible ? 'success' : 'error',
+  });
+}
+
+function renderKPIsInference(kpis, memory) {
+  const ok = memory.gen_feasible;
+  setKPI('kpi-epoch', {
+    value: `${kpis.gen_time_seconds.toFixed(1)}s`,
+    detail: `prefill ${kpis.prefill_seconds.toFixed(2)}s + decode ${kpis.decode_seconds.toFixed(1)}s`,
+    status: ok ? 'success' : 'error',
+  });
+  setKPI('kpi-gen', {
+    value: formatNumber(kpis.gen_tps_target),
+    detail: 'tokens / sec',
+    status: ok ? 'success' : 'error',
+  });
+  setKPI('kpi-train', {
+    value: kpis.gen_samples_per_sec.toFixed(2),
+    detail: `${kpis.decode_ms_per_token.toFixed(1)} ms/token`,
+    status: ok ? 'success' : 'error',
+  });
+  setKPI('kpi-ref', {
+    value: `${kpis.kv_cache_gb.toFixed(1)}GB`,
+    detail: ok ? 'Fits HBM' : 'OOM',
+    status: ok ? 'success' : 'error',
+  });
+}
+
+function renderKPIsPretraining(kpis, memory) {
+  const ok = memory.train_feasible;
+  setKPI('kpi-epoch', {
+    value: `${kpis.step_time_seconds.toFixed(1)}s`,
+    detail: ok ? 'Feasible' : 'Infeasible',
+    status: ok ? 'success' : 'error',
+  });
+  setKPI('kpi-gen', {
+    value: formatNumber(kpis.train_tps_target),
+    detail: 'tokens / sec',
+    status: ok ? 'success' : 'error',
+  });
+  setKPI('kpi-train', {
+    value: kpis.train_samples_per_sec.toFixed(2),
+    detail: 'samples / sec',
+    status: ok ? 'success' : 'error',
+  });
+  setKPI('kpi-ref', {
+    value: `${kpis.total_train_gb.toFixed(1)}GB`,
+    detail: `of ${memory.usable_hbm_gb}GB`,
+    status: ok ? 'success' : 'error',
   });
 }
 
 function renderErrorKPIs() {
-  ['kpi-epoch', 'kpi-gen', 'kpi-train', 'kpi-bottleneck'].forEach((id) => {
+  ['kpi-epoch', 'kpi-gen', 'kpi-train', 'kpi-ref'].forEach((id) => {
     setKPI(id, { value: '\u2014', detail: 'error', status: 'error' });
   });
 }
 
 function setKPI(id, { value, detail, status }) {
   const card = $(`#${id}`);
+  if (!card) return;
   card.querySelector('.kpi-value').textContent = value;
   card.querySelector('.kpi-detail').textContent = detail;
   card.dataset.status = status;
@@ -923,77 +1368,119 @@ function setKPI(id, { value, detail, status }) {
 
 /* ── Chart: Timeline ──────────────────────────────────── */
 function renderTimeline(timeline) {
-  const genH = timeline.gen_hours;
-  const trainH = timeline.train_hours;
-  const colocated = timeline.colocated;
+  if (state.scenario === 'inference') return renderTimelineInference(timeline);
+  if (state.scenario === 'pretraining') return renderTimelinePretraining(timeline);
 
+  const genS = timeline.gen_seconds;
+  const trainS = timeline.train_seconds;
+  const refS = timeline.ref_seconds || 0;
+  const reshardSync = timeline.reshard_actor_sync_seconds || 0;
+  const stepS = timeline.step_time_seconds || 0;
+
+  // Phases run serially on the shared device pool (colocated HybridEngine):
+  // gen → ref → train → actor weight sync (train→gen). Stacked bar shows
+  // cumulative time.
   const traces = [];
+  const seg = (x, name, color, light) => {
+    if (!(x > 0)) return;
+    traces.push({
+      y: ['Step'], x: [x], type: 'bar', orientation: 'h', name,
+      marker: { color },
+      text: [`${x.toFixed(1)}s`], textposition: 'inside',
+      textfont: { color: light ? '#1a1a1a' : '#fff', size: light ? 10 : 12 },
+    });
+  };
 
-  if (colocated) {
-    // Overlapping bars
-    traces.push({
-      y: ['Epoch'],
-      x: [Math.max(genH, trainH)],
-      type: 'bar',
-      orientation: 'h',
-      name: 'Total',
-      marker: { color: '#e2e8f0' },
-    });
-    traces.push({
-      y: ['Generation'],
-      x: [genH],
-      type: 'bar',
-      orientation: 'h',
-      name: 'Generation',
-      marker: { color: '#7c3aed' },
-    });
-    traces.push({
-      y: ['Training'],
-      x: [trainH],
-      type: 'bar',
-      orientation: 'h',
-      name: 'Training',
-      marker: { color: '#ea580c' },
-    });
-  } else {
-    // Sequential: gen then train
-    traces.push({
-      y: ['Epoch'],
-      x: [genH],
-      type: 'bar',
-      orientation: 'h',
-      name: 'Generation',
-      marker: { color: '#7c3aed' },
-      text: [`${genH.toFixed(2)}h`],
-      textposition: 'inside',
-      textfont: { color: '#fff', size: 12 },
-    });
-    traces.push({
-      y: ['Epoch'],
-      x: [trainH],
-      type: 'bar',
-      orientation: 'h',
-      name: 'Training',
-      marker: { color: '#ea580c' },
-      text: [`${trainH.toFixed(2)}h`],
-      textposition: 'inside',
-      textfont: { color: '#fff', size: 12 },
-    });
-  }
+  seg(genS, 'Generation', '#7c3aed');
+  seg(refS, 'Reference', '#06b6d4');
+  seg(trainS, 'Training', '#ea580c');
+  seg(reshardSync, 'Actor sync (train→gen)', '#fbbf24', true);
 
   const layout = {
-    barmode: colocated ? 'group' : 'stack',
-    ...chartLayout('Timeline (hours)'),
-    xaxis: {
-      title: 'Hours',
-      gridcolor: '#f0eeeb',
-      zeroline: false,
-    },
-    yaxis: {
-      automargin: true,
-    },
-    height: 200,
+    barmode: 'stack',
+    ...chartLayout('Timeline (seconds)'),
+    xaxis: { title: 'Seconds', gridcolor: '#f0eeeb', zeroline: false },
+    yaxis: { automargin: true },
+    height: 160,
     margin: { l: 80, r: 30, t: 30, b: 40 },
+    annotations: stepS > 0 ? [{
+      x: stepS,
+      y: 0,
+      text: `${stepS.toFixed(1)}s`,
+      showarrow: false,
+      xanchor: 'left',
+      font: { size: 12, color: '#1a1a1a' },
+    }] : [],
+  };
+
+  Plotly.newPlot('chart-timeline', traces, layout, plotlyConfig());
+}
+
+function renderTimelineInference(timeline) {
+  const prefill = timeline.prefill_seconds || 0;
+  const decode = timeline.decode_seconds || 0;
+  const total = timeline.gen_seconds || prefill + decode;
+
+  const traces = [
+    {
+      y: ['Generation'], x: [prefill], type: 'bar', orientation: 'h',
+      name: 'Prefill', marker: { color: '#7c3aed' },
+      text: [`${prefill.toFixed(2)}s`], textposition: 'inside',
+      textfont: { color: '#fff', size: 12 },
+    },
+    {
+      y: ['Generation'], x: [decode], type: 'bar', orientation: 'h',
+      name: 'Decode', marker: { color: '#06b6d4' },
+      text: [`${decode.toFixed(1)}s`], textposition: 'inside',
+      textfont: { color: '#fff', size: 12 },
+    },
+  ];
+
+  const layout = {
+    barmode: 'stack',
+    ...chartLayout('Generation Timeline (seconds)'),
+    xaxis: { title: 'Seconds', gridcolor: '#f0eeeb', zeroline: false },
+    yaxis: { automargin: true },
+    height: 160,
+    margin: { l: 90, r: 30, t: 30, b: 40 },
+    annotations: total > 0 ? [{
+      x: total, y: 0, text: `${total.toFixed(1)}s`, showarrow: false,
+      xanchor: 'left', font: { size: 12, color: '#1a1a1a' },
+    }] : [],
+  };
+
+  Plotly.newPlot('chart-timeline', traces, layout, plotlyConfig());
+}
+
+function renderTimelinePretraining(timeline) {
+  const bd = timeline.breakdown || {};
+  const parts = [
+    { name: 'Policy Update', value: bd.policy_update || 0, color: '#ea580c' },
+    { name: 'Recompute', value: bd.recompute || 0, color: '#f59e0b' },
+    { name: 'PP Bubble', value: bd.pp_bubble || 0, color: '#fbbf24' },
+    { name: 'Optim Offload', value: bd.optim_offload || 0, color: '#c4b5fd' },
+  ].filter((p) => p.value > 0);
+
+  const total = bd.total || parts.reduce((a, p) => a + p.value, 0);
+
+  const traces = parts.map((p) => ({
+    y: ['Step'], x: [p.value], type: 'bar', orientation: 'h',
+    name: p.name, marker: { color: p.color },
+    text: [`${p.value.toFixed(2)}s`], textposition: 'inside',
+    textfont: { color: '#fff', size: 11 },
+  }));
+
+  const layout = {
+    barmode: 'stack',
+    ...chartLayout('Training Step Breakdown (seconds)'),
+    xaxis: { title: 'Seconds', gridcolor: '#f0eeeb', zeroline: false },
+    yaxis: { automargin: true },
+    height: 160,
+    margin: { l: 80, r: 30, t: 30, b: 40 },
+    annotations: total > 0 ? [{
+      x: total, y: 0, text: `${total.toFixed(1)}s`, showarrow: false,
+      xanchor: 'left', font: { size: 12, color: '#1a1a1a' },
+    }] : [],
   };
 
   Plotly.newPlot('chart-timeline', traces, layout, plotlyConfig());
@@ -1001,50 +1488,37 @@ function renderTimeline(timeline) {
 
 /* ── Chart: Memory ────────────────────────────────────── */
 function renderMemory(memory) {
-  const categories = ['Per-Device Memory'];
+  if (state.scenario === 'inference') return renderMemoryInference(memory);
+  if (state.scenario === 'pretraining') return renderMemoryPretraining(memory);
 
-  const traces = [
-    {
-      y: categories,
-      x: [memory.weight_gb],
-      name: 'Weights',
-      type: 'bar',
-      orientation: 'h',
-      marker: { color: '#7c3aed' },
-    },
-    {
-      y: categories,
-      x: [memory.optimizer_gb],
-      name: 'Optimizer',
-      type: 'bar',
-      orientation: 'h',
-      marker: { color: '#c4b5fd' },
-    },
-    {
-      y: categories,
-      x: [memory.activation_peak_gb],
-      name: 'Activations',
-      type: 'bar',
-      orientation: 'h',
-      marker: { color: '#f59e0b' },
-    },
-    {
-      y: categories,
-      x: [memory.ref_model_gb],
-      name: 'Ref Model',
-      type: 'bar',
-      orientation: 'h',
-      marker: { color: '#06b6d4' },
-    },
-    {
-      y: categories,
-      x: [memory.kv_cache_gb],
-      name: 'KV Cache',
-      type: 'bar',
-      orientation: 'h',
-      marker: { color: '#16a34a' },
-    },
+  const categories = ['Training', 'Generation', 'Reference'];
+
+  // Each phase has its own per-device weight (different parallelism configs).
+  // gen_weight_gb: weight per device under gen parallelism (e.g. TP=4, EP=8)
+  // ref_weight_gb: weight per device under ref parallelism (e.g. TP=1)
+  const genWeight = memory.gen_weight_gb || 0;
+  const refWeight = memory.ref_weight_gb || 0;
+
+  // When ref_offload_cpu is True, ref weights are not resident on GPU during
+  // the ref phase (streamed layer-by-layer from CPU). In that case,
+  // total_ref = ref_activation_peak + ve_weight_ref, and we should NOT
+  // show the full ref_weight in the stacked bar (it would far exceed total_ref).
+  // Detect this by checking if ref_weight exceeds total_ref (indicates offload).
+  const refOffloaded = refWeight > 0 && refWeight > (memory.total_ref_gb + 0.1);
+  const refWeightBar = refOffloaded ? 0 : refWeight;
+
+  const trainTraces = [
+    { y: categories, x: [memory.weight_gb, genWeight, refWeightBar], name: 'Weights', type: 'bar', orientation: 'h', marker: { color: '#7c3aed' } },
+    { y: categories, x: [memory.grad_gb || 0, 0, 0], name: 'Gradients', type: 'bar', orientation: 'h', marker: { color: '#a78bfa' } },
+    { y: categories, x: [memory.optimizer_gb, 0, 0], name: 'Optimizer', type: 'bar', orientation: 'h', marker: { color: '#c4b5fd' } },
+    { y: categories, x: [memory.activation_peak_gb, 0, 0], name: 'Activations', type: 'bar', orientation: 'h', marker: { color: '#f59e0b' } },
+    { y: categories, x: [memory.ref_model_gb, 0, 0], name: 'Ref (resident)', type: 'bar', orientation: 'h', marker: { color: '#06b6d4' } },
+    { y: categories, x: [0, memory.kv_cache_gb, 0], name: 'KV Cache', type: 'bar', orientation: 'h', marker: { color: '#16a34a' } },
+    { y: categories, x: [0, 0, memory.ref_activation_peak_gb], name: 'Ref Activations', type: 'bar', orientation: 'h', marker: { color: '#67e8f9' } },
   ];
+  if (memory.reward_model_gb > 0) {
+    trainTraces.push({ y: categories, x: [memory.reward_model_gb, 0, 0], name: 'Reward', type: 'bar', orientation: 'h', marker: { color: '#f97316' } });
+  }
 
   const shapes = [
     {
@@ -1052,7 +1526,7 @@ function renderMemory(memory) {
       x0: memory.usable_hbm_gb,
       x1: memory.usable_hbm_gb,
       y0: -0.5,
-      y1: 0.5,
+      y1: 2.5,
       line: { color: '#dc2626', width: 2, dash: 'dash' },
     },
   ];
@@ -1060,7 +1534,7 @@ function renderMemory(memory) {
   const annotations = [
     {
       x: memory.usable_hbm_gb,
-      y: 0.55,
+      y: 1.0,
       text: `HBM Limit: ${memory.usable_hbm_gb}GB`,
       showarrow: false,
       font: { size: 11, color: '#dc2626' },
@@ -1068,6 +1542,24 @@ function renderMemory(memory) {
       yanchor: 'bottom',
     },
   ];
+
+  // Feasibility annotations
+  const feasAnnotations = [];
+  const phaseInfo = [
+    { name: 'Training', total: memory.total_train_gb, feasible: memory.train_feasible, idx: 0 },
+    { name: 'Generation', total: memory.total_gen_gb, feasible: memory.gen_feasible, idx: 1 },
+    { name: 'Reference', total: memory.total_ref_gb, feasible: memory.ref_feasible, idx: 2 },
+  ];
+  phaseInfo.forEach((p) => {
+    feasAnnotations.push({
+      x: p.total,
+      y: p.name,
+      text: `${p.total.toFixed(1)}GB ${p.feasible ? 'OK' : 'OOM'}`,
+      showarrow: false,
+      xanchor: 'left',
+      font: { size: 10, color: p.feasible ? '#16a34a' : '#dc2626' },
+    });
+  });
 
   const layout = {
     barmode: 'stack',
@@ -1081,12 +1573,76 @@ function renderMemory(memory) {
       automargin: true,
     },
     shapes,
+    annotations: [...annotations, ...feasAnnotations],
+    height: 280,
+    margin: { l: 120, r: 60, t: 30, b: 40 },
+  };
+
+  Plotly.newPlot('chart-memory', trainTraces, layout, plotlyConfig());
+}
+
+function renderMemoryBars(category, components, totalGb, usableGb, feasible) {
+  // components: [{name, value, color}]
+  const traces = components
+    .filter((c) => c.value > 0)
+    .map((c) => ({
+      y: [category], x: [c.value], name: c.name, type: 'bar', orientation: 'h',
+      marker: { color: c.color },
+    }));
+
+  const shapes = [{
+    type: 'line', x0: usableGb, x1: usableGb, y0: -0.5, y1: 0.5,
+    line: { color: '#dc2626', width: 2, dash: 'dash' },
+  }];
+
+  const annotations = [
+    {
+      x: usableGb, y: 0.5, text: `HBM Limit: ${usableGb}GB`, showarrow: false,
+      font: { size: 11, color: '#dc2626' }, yref: 'paper', yanchor: 'bottom',
+    },
+    {
+      x: totalGb, y: category, text: `${totalGb.toFixed(1)}GB ${feasible ? 'OK' : 'OOM'}`,
+      showarrow: false, xanchor: 'left',
+      font: { size: 11, color: feasible ? '#16a34a' : '#dc2626' },
+    },
+  ];
+
+  const layout = {
+    barmode: 'stack',
+    ...chartLayout('Memory Breakdown (GB)'),
+    xaxis: { title: 'GB', gridcolor: '#f0eeeb', zeroline: false },
+    yaxis: { automargin: true },
+    shapes,
     annotations,
-    height: 220,
-    margin: { l: 120, r: 30, t: 30, b: 40 },
+    height: 200,
+    margin: { l: 100, r: 60, t: 30, b: 40 },
   };
 
   Plotly.newPlot('chart-memory', traces, layout, plotlyConfig());
+}
+
+function renderMemoryInference(memory) {
+  renderMemoryBars(
+    'Generation',
+    [
+      { name: 'Weights', value: memory.gen_weight_gb, color: '#7c3aed' },
+      { name: 'KV Cache', value: memory.kv_cache_gb, color: '#16a34a' },
+    ],
+    memory.total_gen_gb, memory.usable_hbm_gb, memory.gen_feasible
+  );
+}
+
+function renderMemoryPretraining(memory) {
+  renderMemoryBars(
+    'Training',
+    [
+      { name: 'Weights', value: memory.weight_gb, color: '#7c3aed' },
+      { name: 'Gradients', value: memory.grad_gb || 0, color: '#a78bfa' },
+      { name: 'Optimizer', value: memory.optimizer_gb, color: '#c4b5fd' },
+      { name: 'Activations', value: memory.activation_peak_gb, color: '#f59e0b' },
+    ],
+    memory.total_train_gb, memory.usable_hbm_gb, memory.train_feasible
+  );
 }
 
 /* ── Chart: Topology ──────────────────────────────────── */
@@ -1172,31 +1728,41 @@ function renderParetoChart(results) {
   const pareto = results.filter((r) => r.is_pareto);
   const oom = results.filter((r) => r.is_oom);
 
+  function hoverText(r) {
+    const p = r.parallelism || {};
+    const cp = p.cp || 1;
+    const sp = p.sp ? ', SP' : '';
+    const cpStr = cp > 1 ? `, CP=${cp}${sp}` : '';
+    return `${r.devices} devices<br>TP=${p.tp} PP=${p.pp} EP=${p.ep||1} DP=${p.dp}${cpStr}<br>${(r.step_time_seconds||0).toFixed(1)}s`;
+  }
+
   const traces = [];
 
   if (feasible.length > 0) {
     traces.push({
       x: feasible.map((r) => r.devices),
-      y: feasible.map((r) => r.epoch_time_hours),
+      y: feasible.map((r) => r.step_time_seconds),
       mode: 'markers',
       type: 'scatter',
       name: 'Feasible',
       marker: { color: '#6b7280', size: 8, opacity: 0.5 },
-      text: feasible.map((r) => `${r.devices} devices<br>TP=${r.parallelism.tp} PP=${r.parallelism.pp}<br>${r.epoch_time_hours.toFixed(2)}h`),
+      text: feasible.map(hoverText),
       hoverinfo: 'text',
     });
   }
 
   if (pareto.length > 0) {
+    // Sort Pareto points by devices for a clean connecting line
+    const sorted = [...pareto].sort((a, b) => a.devices - b.devices || a.step_time_seconds - b.step_time_seconds);
     traces.push({
-      x: pareto.map((r) => r.devices),
-      y: pareto.map((r) => r.epoch_time_hours),
+      x: sorted.map((r) => r.devices),
+      y: sorted.map((r) => r.step_time_seconds),
       mode: 'markers+lines',
       type: 'scatter',
       name: 'Pareto Optimal',
       marker: { color: '#CF0A2C', size: 12, symbol: 'diamond' },
       line: { color: '#CF0A2C', width: 1, dash: 'dot' },
-      text: pareto.map((r) => `${r.devices} devices<br>TP=${r.parallelism.tp} PP=${r.parallelism.pp}<br>${r.epoch_time_hours.toFixed(2)}h`),
+      text: sorted.map(hoverText),
       hoverinfo: 'text',
     });
   }
@@ -1204,20 +1770,20 @@ function renderParetoChart(results) {
   if (oom.length > 0) {
     traces.push({
       x: oom.map((r) => r.devices),
-      y: oom.map((r) => r.epoch_time_hours),
+      y: oom.map((r) => r.step_time_seconds),
       mode: 'markers',
       type: 'scatter',
       name: 'OOM',
       marker: { color: '#dc2626', size: 8, symbol: 'x', opacity: 0.5 },
-      text: oom.map((r) => `${r.devices} devices (OOM)`),
+      text: oom.map(hoverText),
       hoverinfo: 'text',
     });
   }
 
   const layout = {
-    ...chartLayout('Pareto Search — Devices vs Epoch Time'),
+    ...chartLayout('Pareto Search — Devices vs Step Time'),
     xaxis: { title: 'Devices', gridcolor: '#f0eeeb', zeroline: false },
-    yaxis: { title: 'Epoch Time (hours)', gridcolor: '#f0eeeb', zeroline: false },
+    yaxis: { title: 'Step Time (seconds)', gridcolor: '#f0eeeb', zeroline: false },
     height: 350,
     margin: { l: 60, r: 30, t: 30, b: 50 },
   };
@@ -1226,8 +1792,8 @@ function renderParetoChart(results) {
 }
 
 function renderSensitivityChart(results) {
-  const xVals = results.map((r) => String(r.sweep_value));
-  const yVals = results.map((r) => r.epoch_time_hours);
+  const xVals = results.map((r) => String(r.sweep_value ?? ''));
+  const yVals = results.map((r) => r.step_time_seconds ?? 0);
   const colors = results.map((r) => (r.is_oom ? '#dc2626' : r.feasible ? '#16a34a' : '#f59e0b'));
 
   const trace = {
@@ -1235,7 +1801,7 @@ function renderSensitivityChart(results) {
     y: yVals,
     type: 'bar',
     marker: { color: colors },
-    text: yVals.map((v) => `${v.toFixed(2)}h`),
+    text: yVals.map((v) => `${v.toFixed(1)}s`),
     textposition: 'outside',
     textfont: { size: 11 },
   };
@@ -1249,7 +1815,7 @@ function renderSensitivityChart(results) {
       type: 'category',
     },
     yaxis: {
-      title: 'Epoch Time (hours)',
+      title: 'Step Time (seconds)',
       gridcolor: '#f0eeeb',
       zeroline: false,
     },
@@ -1270,33 +1836,35 @@ function renderSearchTable(results, mode) {
 
   if (mode === 'pareto') {
     thead.innerHTML = `<tr>
-      <th>Devices</th><th>TP</th><th>PP</th><th>DP</th><th>EP</th>
-      <th>Epoch (h)</th><th>Gen TPS</th><th>Train TPS</th><th>Status</th>
+      <th>Devices</th><th>TP</th><th>PP</th><th>DP</th><th>EP</th><th>CP</th>
+      <th>Step (s)</th><th>Gen TPS</th><th>Train TPS</th><th>Ref TPS</th><th>Status</th>
     </tr>`;
     tbody.innerHTML = results
       .map((r) => {
         const cls = r.is_oom ? 'oom' : r.is_pareto ? 'pareto' : '';
         const statusText = r.is_oom ? 'OOM' : r.feasible ? (r.is_pareto ? 'Pareto' : 'OK') : 'Infeasible';
+        const p = r.parallelism || {};
+        const cp = p.cp || 1;
         return `<tr class="${cls}">
-          <td>${r.devices}</td><td>${r.parallelism.tp}</td><td>${r.parallelism.pp}</td>
-          <td>${r.parallelism.dp}</td><td>${r.parallelism.ep}</td>
-          <td>${r.epoch_time_hours.toFixed(2)}</td><td>${formatNumber(r.gen_tps)}</td>
-          <td>${formatNumber(r.train_tps)}</td><td>${statusText}</td>
+          <td>${r.devices ?? ''}</td><td>${p.tp ?? ''}</td><td>${p.pp ?? ''}</td>
+          <td>${p.dp ?? ''}</td><td>${p.ep ?? ''}</td><td>${cp}</td>
+          <td>${(r.step_time_seconds ?? 0).toFixed(1)}</td><td>${formatNumber(r.gen_tps)}</td>
+          <td>${formatNumber(r.train_tps)}</td><td>${formatNumber(r.ref_tps)}</td><td>${statusText}</td>
         </tr>`;
       })
       .join('');
   } else {
     thead.innerHTML = `<tr>
-      <th>Value</th><th>Epoch (h)</th><th>Gen TPS</th><th>Train TPS</th><th>Status</th>
+      <th>Value</th><th>Step (s)</th><th>Gen TPS</th><th>Train TPS</th><th>Ref TPS</th><th>Status</th>
     </tr>`;
     tbody.innerHTML = results
       .map((r) => {
         const cls = r.is_oom ? 'oom' : '';
         const statusText = r.is_oom ? 'OOM' : r.feasible ? 'OK' : 'Infeasible';
         return `<tr class="${cls}">
-          <td>${r.sweep_value}</td>
-          <td>${r.epoch_time_hours.toFixed(2)}</td><td>${formatNumber(r.gen_tps)}</td>
-          <td>${formatNumber(r.train_tps)}</td><td>${statusText}</td>
+          <td>${r.sweep_value ?? ''}</td>
+          <td>${(r.step_time_seconds ?? 0).toFixed(1)}</td><td>${formatNumber(r.gen_tps)}</td>
+          <td>${formatNumber(r.train_tps)}</td><td>${formatNumber(r.ref_tps)}</td><td>${statusText}</td>
         </tr>`;
       })
       .join('');
@@ -1333,18 +1901,22 @@ function plotlyConfig() {
 
 /* ── Utility ──────────────────────────────────────────── */
 function intVal(id) {
-  return parseInt($(`#${id}`).value, 10) || 0;
+  const el = $(`#${id}`);
+  if (!el) return 0;
+  return parseInt(el.value, 10) || 0;
 }
 
 function intValOrNull(id) {
-  const v = $(`#${id}`).value;
+  const el = $(`#${id}`);
+  if (!el) return null;
+  const v = el.value;
   if (v === '' || v === null || v === undefined) return null;
   const n = parseInt(v, 10);
   return isNaN(n) ? null : n;
 }
 
 function formatNumber(n) {
-  if (n === null || n === undefined) return '\u2014';
+  if (n === null || n === undefined || isNaN(n)) return '\u2014';
   return n.toLocaleString('en-US', { maximumFractionDigits: 0 });
 }
 

@@ -1,12 +1,16 @@
 """HuggingFace config.json → ModelConfig converter.
 
 Supports importing model architectures from HuggingFace Hub and converting
-their configuration dictionaries into rl_perf ModelConfig objects.
+their configuration dictionaries into llm_perf ModelConfig objects.
 """
 
 from __future__ import annotations
 
-from rl_perf.config import LayerConfig, ModelConfig
+from llm_perf.config import LayerConfig, ModelConfig
+
+# Network timeout (seconds) for HuggingFace Hub metadata/download requests, so a
+# slow or unreachable Hub cannot block a FastAPI worker indefinitely.
+DOWNLOAD_TIMEOUT_S: float = 15.0
 
 SUPPORTED_ARCHITECTURES: list[str] = [
     "LlamaForCausalLM",
@@ -199,6 +203,18 @@ def fetch_hf_config(model_id: str) -> dict:
 
     import json
 
-    config_path = hf_hub_download(repo_id=model_id, filename="config.json")
+    # Bound the metadata/network requests so a slow or unreachable Hub does not
+    # block the worker indefinitely; surface a clear timeout error instead.
+    try:
+        config_path = hf_hub_download(
+            repo_id=model_id,
+            filename="config.json",
+            etag_timeout=DOWNLOAD_TIMEOUT_S,
+        )
+    except Exception as e:
+        raise TimeoutError(
+            f"Failed to fetch config.json for '{model_id}' from HuggingFace Hub "
+            f"within {DOWNLOAD_TIMEOUT_S}s: {e}"
+        ) from e
     with open(config_path) as f:
         return json.load(f)
